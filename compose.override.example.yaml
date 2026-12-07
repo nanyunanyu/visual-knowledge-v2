@@ -1,0 +1,16 @@
+# Copy to compose.override.yaml for local development overrides (e.g., expose sandbox port or hot-mount code).
+services:
+  api:
+    volumes:
+      - ./backend:/workbench/backend
+      - ./collectors:/workbench/collectors
+  collector:
+    volumes:
+      - ./backend:/workbench/backend
+      - ./collectors:/workbench/collectors
+  vision:
+    volumes:
+      - ./backend:/workbench/backend
+  script-sandbox:
+    ports:
+      - "127.0.0.1:18090:8090"

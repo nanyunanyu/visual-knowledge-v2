@@ -1,0 +1,11 @@
+{
+  "slug": "wikimedia-commons-anatomy",
+  "name": "Wikimedia Commons 解剖学图谱分类",
+  "entry_url": "https://commons.wikimedia.org/wiki/Category:Human_anatomy",
+  "disciplines": ["基础医学", "临床医学", "生物学"],
+  "image_types": "解剖示意图与医学图谱",
+  "license": "CC-BY / CC0 / Public Domain",
+  "estimated_total": 1500,
+  "media_hosts": ["upload.wikimedia.org", "commons.wikimedia.org"],
+  "strategy_summary": "调用 Wikimedia Commons MediaWiki API 遍历分类页 cmcontinue 游标并筛选 JPEG/PNG 原图"
+}

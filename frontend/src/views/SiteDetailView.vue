@@ -1,0 +1,566 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { ArrowLeft, CheckCircle2, Play, RotateCcw, Save, Sparkles, Terminal } from "lucide-vue-next";
+import { api, fmtDate, SCOPE_STATUS_META, SITE_STATUS_META, toast, type Data } from "../api";
+import AppDialog from "../components/ui/AppDialog.vue";
+import FunnelBar from "../components/ui/FunnelBar.vue";
+import StatusBadge from "../components/ui/StatusBadge.vue";
+
+const route = useRoute();
+const router = useRouter();
+const siteId = computed(() => String(route.params.id || ""));
+
+const site = ref<Data | null>(null);
+const activeTab = ref<"scopes" | "script" | "runs">("scopes");
+const loading = ref(true);
+const busy = ref(false);
+
+const selectedAdapterId = ref<string>("");
+const codeDraft = ref("");
+const strategyDraft = ref("");
+const dryRunReport = ref<Data | null>(null);
+const dryRunning = ref(false);
+
+const scopeModal = ref(false);
+const newScope = ref({ scope_key: "", label: "", entry_url: "", estimated_items: 0 });
+const runLimitModal = ref(false);
+const runTargetImages = ref(0);
+const runMaxPages = ref(0);
+
+const credsModal = ref(false);
+const credsCookies = ref("");
+const credsHeadersJson = ref("{}");
+
+let pollTimer: number | undefined;
+
+const selectedAdapter = computed(() => {
+  const list = (site.value?.adapters || []) as Data[];
+  return list.find((a) => a.id === selectedAdapterId.value) || list[0] || null;
+});
+
+function syncEditor(adapter: Data | null) {
+  if (!adapter) return;
+  selectedAdapterId.value = adapter.id;
+  codeDraft.value = adapter.script_code || "";
+  strategyDraft.value = adapter.strategy_summary || "";
+  dryRunReport.value = adapter.verification_report || null;
+}
+
+async function load(background = false) {
+  if (!background) loading.value = true;
+  try {
+    const res = await api<Data>(`/sites/${encodeURIComponent(siteId.value)}`);
+    const prevId = site.value?.active_adapter_id;
+    site.value = res;
+    if (!selectedAdapterId.value || prevId !== res.active_adapter_id) {
+      const active = (res.adapters || []).find((a: Data) => a.id === res.active_adapter_id) || res.adapters?.[0] || null;
+      syncEditor(active);
+    }
+  } catch (e) {
+    if (!background) toast.error((e as Error).message);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function toggleFlag(field: "auto_process_ai" | "schedule_enabled" | "needs_coverage_check", val: boolean) {
+  if (!site.value) return;
+  try {
+    await api(`/sites/${siteId.value}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [field]: val }),
+    });
+    toast.success("站点设置已更新");
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  }
+}
+
+async function trigger(kind: "map" | "author") {
+  busy.value = true;
+  try {
+    await api(`/sites/${siteId.value}/${kind}`, { method: "POST" });
+    toast.success(kind === "map" ? "已排队站点结构盘点" : "已排队 AI 编写与四重验证");
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function startCollect() {
+  busy.value = true;
+  try {
+    await api(`/sites/${siteId.value}/collect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        trigger_kind: site.value?.collection_status === "partial" ? "resume" : "manual",
+        target_images: runTargetImages.value || 0,
+        max_pages: runMaxPages.value || 0,
+      }),
+    });
+    runLimitModal.value = false;
+    toast.success("已启动站点采集运行");
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function dryRun(saveAndActivate: boolean) {
+  if (!codeDraft.value.trim()) return;
+  dryRunning.value = true;
+  try {
+    const res = await api<Data>(`/sites/${siteId.value}/adapters/dry-run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        script_code: codeDraft.value,
+        strategy_summary: strategyDraft.value,
+        save_if_passed: saveAndActivate,
+      }),
+    });
+    dryRunReport.value = res.report;
+    if (saveAndActivate) {
+      toast.success(`脚本 v${res.version} 验证状态：${res.verification_status}`);
+      selectedAdapterId.value = res.adapter_id;
+      await load(true);
+    } else {
+      toast.info(`试跑完成：验证状态 ${res.report.verification_status}`);
+    }
+  } catch (e) {
+    toast.error((e as Error).message);
+  } finally {
+    dryRunning.value = false;
+  }
+}
+
+async function saveDraftOnly() {
+  try {
+    const res = await api<Data>(`/sites/${siteId.value}/adapters/draft`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ script_code: codeDraft.value, strategy_summary: strategyDraft.value, activate: false }),
+    });
+    toast.success(`已保存为草稿 v${res.version}`);
+    selectedAdapterId.value = res.id;
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  }
+}
+
+async function patchScope(scopeId: string, body: Data) {
+  try {
+    await api(`/sites/${siteId.value}/scopes/${scopeId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    toast.success("Scope 已更新");
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  }
+}
+
+async function addScope() {
+  try {
+    await api(`/sites/${siteId.value}/scopes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(newScope.value),
+    });
+    scopeModal.value = false;
+    newScope.value = { scope_key: "", label: "", entry_url: "", estimated_items: 0 };
+    toast.success("已添加子采集域");
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  }
+}
+
+async function saveCreds(clear = false) {
+  try {
+    const headers = clear ? {} : JSON.parse(credsHeadersJson.value || "{}");
+    await api(`/sites/${siteId.value}/credentials`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ headers, cookies: clear ? "" : credsCookies.value, clear }),
+    });
+    credsModal.value = false;
+    toast.success(clear ? "已清除站点凭据" : "凭据已加密保存");
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  }
+}
+
+async function cancelRun(runId: string) {
+  try {
+    await api(`/runs/${runId}/cancel`, { method: "POST" });
+    toast.info("已发送取消请求");
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  }
+}
+
+onMounted(() => {
+  void load();
+  pollTimer = window.setInterval(() => void load(true), 4000);
+});
+onUnmounted(() => {
+  if (pollTimer !== undefined) window.clearInterval(pollTimer);
+});
+</script>
+
+<template>
+  <div v-if="site" class="space-y-5">
+    <div class="flex flex-wrap items-start justify-between gap-4">
+      <div class="space-y-1">
+        <button type="button" class="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-200" @click="router.push('/sites')">
+          <ArrowLeft class="h-3.5 w-3.5" /> 返回站点台账
+        </button>
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h1 class="text-xl font-bold">{{ site.name }}</h1>
+          <StatusBadge
+            :label="SITE_STATUS_META[site.collection_status]?.label || site.collection_status"
+            :tone="SITE_STATUS_META[site.collection_status]?.tone"
+          />
+          <span v-if="site.needs_coverage_check" class="rounded bg-rose-100 px-2 py-0.5 text-xs font-medium text-rose-700 dark:bg-rose-500/20 dark:text-rose-300">
+            需核查采全度
+          </span>
+        </div>
+        <div class="text-xs text-slate-500">
+          <a :href="site.canonical_url || site.entry_url" target="_blank" class="underline hover:text-sky-600">{{ site.canonical_url || site.entry_url }}</a>
+          <span v-if="site.exhaustion_reason" class="ml-3">状态依据：{{ site.exhaustion_reason }}</span>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900" @click="credsModal = true">
+          {{ site.credentials_configured ? "已配凭据" : "配置凭据" }}
+        </button>
+        <button type="button" :disabled="busy" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900" @click="trigger('map')">
+          AI 结构盘点
+        </button>
+        <button type="button" :disabled="busy" class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300" @click="trigger('author')">
+          <Sparkles class="h-3.5 w-3.5" /> AI 编脚本并严验证
+        </button>
+        <button type="button" :disabled="busy" class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-700 dark:bg-sky-500" @click="runLimitModal = true">
+          <Play class="h-3.5 w-3.5" /> {{ site.collection_status === 'partial' ? '从断点续采' : '启动采集' }}
+        </button>
+        <button
+          type="button"
+          class="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+          @click="router.push({ path: '/review', query: { site_id: site.id } })"
+        >
+          查看本站点资产 →
+        </button>
+      </div>
+    </div>
+
+    <!-- Funnel & Strategy Strip -->
+    <div class="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-4 dark:border-slate-800 dark:bg-slate-900">
+      <div class="md:col-span-2">
+        <div class="mb-1 text-xs font-medium text-slate-500">站点采集漏斗（跨轮次持久累计）</div>
+        <FunnelBar :estimated="site.estimated_total" :discovered="site.discovered_count" :ingested="site.ingested_count" />
+        <div class="mt-2 flex flex-wrap gap-3 text-xs text-slate-500 tabular-nums">
+          <span>去重跳过：<strong>{{ site.deduped_count }}</strong></span>
+          <span>质检淘汰：<strong>{{ site.filtered_quality_count }}</strong></span>
+          <span>视觉无关：<strong>{{ site.filtered_vision_count }}</strong></span>
+          <span>失败重试项：<strong>{{ site.retryable_failed_count }}</strong></span>
+        </div>
+      </div>
+      <div class="space-y-2 text-xs">
+        <label class="flex cursor-pointer items-center justify-between rounded-lg border border-slate-100 p-2 dark:border-slate-800">
+          <span>采后自动识图生成</span>
+          <input type="checkbox" :checked="site.auto_process_ai" @change="toggleFlag('auto_process_ai', ($event.target as HTMLInputElement).checked)" />
+        </label>
+        <label class="flex cursor-pointer items-center justify-between rounded-lg border border-slate-100 p-2 dark:border-slate-800">
+          <span>定期增量巡检 ({{ site.schedule_interval_days }}天)</span>
+          <input type="checkbox" :checked="site.schedule_enabled" @change="toggleFlag('schedule_enabled', ($event.target as HTMLInputElement).checked)" />
+        </label>
+      </div>
+      <div class="space-y-2 text-xs">
+        <label class="flex cursor-pointer items-center justify-between rounded-lg border border-slate-100 p-2 dark:border-slate-800">
+          <span>标记为待核查采全度</span>
+          <input type="checkbox" :checked="site.needs_coverage_check" @change="toggleFlag('needs_coverage_check', ($event.target as HTMLInputElement).checked)" />
+        </label>
+        <div class="rounded-lg bg-slate-50 px-2.5 py-2 text-[11px] text-slate-500 dark:bg-slate-950">
+          最近运行：{{ fmtDate(site.last_run_at) }}
+        </div>
+      </div>
+    </div>
+
+    <!-- Tabs -->
+    <div class="flex gap-1 border-b border-slate-200 dark:border-slate-800">
+      <button
+        v-for="tab in [
+          { key: 'scopes', label: `采集域 Scopes (${site.scopes?.length || 0})` },
+          { key: 'script', label: `脚本实验室 (${site.adapters?.length || 0} 版本)` },
+          { key: 'runs', label: `运行日志 (${site.runs?.length || 0})` },
+        ]"
+        :key="tab.key"
+        type="button"
+        :class="[
+          'border-b-2 px-4 py-2 text-sm font-medium transition',
+          activeTab === tab.key
+            ? 'border-slate-900 text-slate-900 dark:border-sky-400 dark:text-sky-300'
+            : 'border-transparent text-slate-500 hover:text-slate-700',
+        ]"
+        @click="activeTab = tab.key as any"
+      >
+        {{ tab.label }}
+      </button>
+    </div>
+
+    <!-- Tab 1: Scopes -->
+    <section v-if="activeTab === 'scopes'" class="space-y-3">
+      <div class="flex items-center justify-between">
+        <p class="text-xs text-slate-500">每个子栏目或分类独立保存游标（Cursor）和已扫页记录，避免多分类站点漏采或丢断点。</p>
+        <button type="button" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium dark:border-slate-700 dark:bg-slate-900" @click="scopeModal = true">
+          ＋ 添加 Scope
+        </button>
+      </div>
+      <div class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <table class="w-full text-left text-xs">
+          <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950/60">
+            <tr>
+              <th class="px-3 py-2.5">Scope 标识 / 名称</th>
+              <th class="px-3 py-2.5">入口 URL</th>
+              <th class="px-3 py-2.5">状态</th>
+              <th class="px-3 py-2.5">当前断点 Cursor</th>
+              <th class="px-3 py-2.5">统计（页/发现/入库）</th>
+              <th class="px-3 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            <tr v-for="sc in site.scopes" :key="sc.id">
+              <td class="px-3 py-2.5">
+                <div class="font-semibold">{{ sc.label }}</div>
+                <div class="font-mono text-[11px] text-slate-400">{{ sc.scope_key }}</div>
+              </td>
+              <td class="max-w-64 truncate px-3 py-2.5">
+                <a :href="sc.entry_url" target="_blank" class="text-sky-600 hover:underline dark:text-sky-400">{{ sc.entry_url }}</a>
+              </td>
+              <td class="px-3 py-2.5">
+                <StatusBadge :label="SCOPE_STATUS_META[sc.status]?.label || sc.status" :tone="SCOPE_STATUS_META[sc.status]?.tone" />
+              </td>
+              <td class="max-w-44 truncate px-3 py-2.5 font-mono text-[11px] text-slate-500">{{ sc.cursor || "（空）" }}</td>
+              <td class="px-3 py-2.5 tabular-nums">
+                {{ sc.pages_scanned }} 页 · 发现 {{ sc.discovered_items }} · 入库 {{ sc.ingested_items }}
+                <span v-if="sc.estimated_items" class="text-slate-400">/ 预估 {{ sc.estimated_items }}</span>
+              </td>
+              <td class="px-3 py-2.5 text-right">
+                <div class="inline-flex gap-1.5">
+                  <button type="button" class="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 hover:bg-slate-50 dark:border-slate-700" @click="patchScope(sc.id, { reset_cursor: true })">
+                    <RotateCcw class="h-3 w-3" /> 重置断点
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded border border-slate-200 px-2 py-1 hover:bg-slate-50 dark:border-slate-700"
+                    @click="patchScope(sc.id, { status: sc.status === 'skipped' ? 'pending' : 'skipped' })"
+                  >
+                    {{ sc.status === 'skipped' ? '恢复' : '跳过' }}
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Tab 2: Script Lab -->
+    <section v-if="activeTab === 'script'" class="grid gap-4 lg:grid-cols-3">
+      <div class="space-y-3 lg:col-span-2">
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+          <div class="flex items-center gap-2">
+            <Terminal class="h-4 w-4 text-slate-500" />
+            <select
+              v-model="selectedAdapterId"
+              class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+              @change="syncEditor(selectedAdapter)"
+            >
+              <option v-for="ad in site.adapters" :key="ad.id" :value="ad.id">
+                v{{ ad.version }} · {{ ad.origin }} · {{ ad.verification_status }}{{ ad.id === site.active_adapter_id ? ' (当前激活)' : '' }}
+              </option>
+            </select>
+            <input
+              v-model="strategyDraft"
+              placeholder="脚本策略说明..."
+              class="w-64 rounded-lg border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 dark:border-slate-700" @click="saveDraftOnly">
+              <Save class="h-3.5 w-3.5" /> 存为草稿
+            </button>
+            <button type="button" :disabled="dryRunning" class="rounded-lg border border-sky-300 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200" @click="dryRun(false)">
+              仅沙盒试跑验证
+            </button>
+            <button type="button" :disabled="dryRunning" class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-700 dark:bg-sky-500" @click="dryRun(true)">
+              <CheckCircle2 class="h-3.5 w-3.5" /> 试跑验证并激活
+            </button>
+          </div>
+        </div>
+
+        <textarea
+          v-model="codeDraft"
+          rows="22"
+          placeholder="在此查看、编写或修改符合 def collect(ctx): 契约的 Python 脚本..."
+          class="w-full rounded-xl border border-slate-200 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100 focus:outline-none dark:border-slate-800"
+        />
+      </div>
+
+      <div class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <h3 class="text-sm font-semibold">四重严格验证报告</h3>
+        <div v-if="!dryRunReport" class="py-8 text-center text-xs text-slate-400">点击「沙盒试跑验证」生成多页与断点报告</div>
+        <div v-else class="space-y-3 text-xs">
+          <div class="flex items-center justify-between">
+            <span class="text-slate-500">验证结果</span>
+            <StatusBadge
+              :label="dryRunReport.verification_status || 'unknown'"
+              :tone="dryRunReport.verification_status === 'verified' ? 'emerald' : dryRunReport.verification_status === 'suspect' ? 'rose' : 'slate'"
+            />
+          </div>
+          <div class="grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-2.5 tabular-nums dark:bg-slate-950">
+            <div>第1轮条目：<strong>{{ dryRunReport.run1_items ?? '—' }}</strong></div>
+            <div>第1轮页数：<strong>{{ dryRunReport.run1_pages ?? '—' }}</strong></div>
+            <div>有效样图：<strong>{{ dryRunReport.valid_sample_count ?? '—' }}</strong></div>
+            <div>第2轮续采：<strong>{{ dryRunReport.run2_items ?? '—' }}</strong></div>
+          </div>
+          <div v-if="dryRunReport.cursor_resume_check" class="rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
+            <div class="font-medium">
+              Cursor 断点校验：
+              <span :class="dryRunReport.cursor_resume_check.passed ? 'text-emerald-600' : 'text-rose-600'">
+                {{ dryRunReport.cursor_resume_check.passed ? '通过' : '未通过' }}
+              </span>
+            </div>
+            <div class="mt-1 text-slate-500">{{ dryRunReport.cursor_resume_check.reason }}</div>
+          </div>
+          <div v-if="dryRunReport.sample_checks?.length" class="space-y-1.5">
+            <div class="font-medium text-slate-500">下载样本检查</div>
+            <div v-for="(s, idx) in dryRunReport.sample_checks" :key="idx" class="rounded border border-slate-100 p-2 dark:border-slate-800">
+              <div class="flex items-center justify-between">
+                <a :href="s.url" target="_blank" class="truncate text-sky-600 underline">样本 {{ idx + 1 }}</a>
+                <span :class="s.valid ? 'text-emerald-600' : 'text-rose-600'">{{ s.valid ? `${s.width}×${s.height}` : '失败' }}</span>
+              </div>
+              <div class="mt-0.5 text-[11px] text-slate-400">{{ s.reason }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Runs -->
+    <section v-if="activeTab === 'runs'" class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <table class="w-full text-left text-xs">
+        <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950/60">
+          <tr>
+            <th class="px-3 py-2.5">触发方式 / 时间</th>
+            <th class="px-3 py-2.5">状态</th>
+            <th class="px-3 py-2.5">扫页 / 发现 / 入库 / 去重</th>
+            <th class="px-3 py-2.5">摘要</th>
+            <th class="px-3 py-2.5 text-right">操作</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+          <tr v-for="r in site.runs" :key="r.id">
+            <td class="px-3 py-2.5">
+              <div class="font-medium">{{ r.trigger_kind }}</div>
+              <div class="text-slate-400">{{ fmtDate(r.created_at) }}</div>
+            </td>
+            <td class="px-3 py-2.5">
+              <StatusBadge :label="SITE_STATUS_META[r.status]?.label || r.status" :tone="SITE_STATUS_META[r.status]?.tone" />
+            </td>
+            <td class="px-3 py-2.5 tabular-nums">
+              {{ r.pages_scanned }} 页 · {{ r.items_discovered }} 发现 · <strong class="text-emerald-600">{{ r.items_ingested }}</strong> 入库 · {{ r.items_deduped }} 重
+            </td>
+            <td class="max-w-md px-3 py-2.5 text-slate-500">{{ r.error || r.summary || '—' }}</td>
+            <td class="px-3 py-2.5 text-right">
+              <button v-if="r.status === 'queued' || r.status === 'running'" type="button" class="rounded border border-rose-300 px-2 py-1 text-rose-600" @click="cancelRun(r.id)">
+                取消
+              </button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- Modals -->
+    <AppDialog v-model:open="runLimitModal" title="启动站点采集 / 断点续采">
+      <div class="space-y-3 text-sm">
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-xs font-medium">本轮新增图片限额（0 为不限）</label>
+            <input v-model.number="runTargetImages" type="number" min="0" class="w-full rounded-lg border border-slate-300 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium">本轮最大扫描页数（0 用默认设置）</label>
+            <input v-model.number="runMaxPages" type="number" min="0" class="w-full rounded-lg border border-slate-300 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
+          </div>
+        </div>
+        <p class="text-xs text-slate-500">注意：达到限额暂停时，V2 会完整保留所有 Scope 断点游标并将站点标为「断点待续采」，绝不会丢失进度。</p>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700" @click="runLimitModal = false">取消</button>
+          <button type="button" class="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-medium text-white dark:bg-sky-500" @click="startCollect">立即启动</button>
+        </div>
+      </div>
+    </AppDialog>
+
+    <AppDialog v-model:open="scopeModal" title="添加采集域 Scope">
+      <form class="space-y-3 text-sm" @submit.prevent="addScope">
+        <div>
+          <label class="mb-1 block text-xs font-medium">Scope 标识 *</label>
+          <input v-model="newScope.scope_key" required placeholder="例如 category:anatomy" class="w-full rounded-lg border border-slate-300 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium">展示名称</label>
+          <input v-model="newScope.label" placeholder="解剖学栏目" class="w-full rounded-lg border border-slate-300 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium">栏目入口 URL *</label>
+          <input v-model="newScope.entry_url" required class="w-full rounded-lg border border-slate-300 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium">预估条目数</label>
+          <input v-model.number="newScope.estimated_items" type="number" min="0" class="w-full rounded-lg border border-slate-300 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700" @click="scopeModal = false">取消</button>
+          <button type="submit" class="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-medium text-white dark:bg-sky-500">添加</button>
+        </div>
+      </form>
+    </AppDialog>
+
+    <AppDialog v-model:open="credsModal" title="站点请求凭据（加密存储）">
+      <div class="space-y-3 text-sm">
+        <div>
+          <label class="mb-1 block text-xs font-medium">自定义请求头 JSON</label>
+          <textarea v-model="credsHeadersJson" rows="3" class="w-full rounded-lg border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium">Cookie 字符串</label>
+          <textarea v-model="credsCookies" rows="3" class="w-full rounded-lg border border-slate-300 p-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+        </div>
+        <div class="flex justify-between pt-2">
+          <button type="button" class="rounded-lg border border-rose-300 px-3 py-1.5 text-xs text-rose-600" @click="saveCreds(true)">清除凭据</button>
+          <div class="flex gap-2">
+            <button type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700" @click="credsModal = false">取消</button>
+            <button type="button" class="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-medium text-white dark:bg-sky-500" @click="saveCreds(false)">保存</button>
+          </div>
+        </div>
+      </div>
+    </AppDialog>
+  </div>
+</template>

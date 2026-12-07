@@ -1,0 +1,129 @@
+"""Production overview dashboard and readiness endpoints."""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Header
+from sqlalchemy import func, select, text
+
+from .. import config, constants, prompts
+from ..collection import sandbox_client
+from ..db import db_session
+from ..db.models import Asset, AssetAnnotation, CollectionRun, ModelUsage, Site
+from ..discovery import service as discovery_svc
+
+router = APIRouter()
+
+
+@router.get("/health")
+def health():
+    return {"ok": True, "version": constants.APP_VERSION}
+
+
+@router.get("/ready")
+def ready():
+    with db_session() as db:
+        db.execute(text("SELECT 1"))
+    return {"ok": True}
+
+
+@router.get("/api/v1/me")
+def me(x_forwarded_user: str | None = Header(default=None)):
+    return {"username": (x_forwarded_user or "").strip()}
+
+
+@router.get("/api/v1/dashboard")
+def dashboard() -> dict[str, Any]:
+    with db_session() as db:
+        total_assets = db.scalar(select(func.count(Asset.id))) or 0
+        total_sites = db.scalar(select(func.count(Site.id)).where(Site.deleted_at.is_(None))) or 0
+        site_statuses = dict(
+            db.execute(select(Site.collection_status, func.count()).where(Site.deleted_at.is_(None)).group_by(Site.collection_status)).all()
+        )
+        review_statuses = dict(
+            db.execute(select(AssetAnnotation.review_status, func.count()).group_by(AssetAnnotation.review_status)).all()
+        )
+        ai_statuses = dict(
+            db.execute(select(AssetAnnotation.ai_stage_state, func.count()).group_by(AssetAnnotation.ai_stage_state)).all()
+        )
+        quality_review = db.scalar(select(func.count(Asset.id)).where(Asset.quality == "review")) or 0
+
+        # 30-discipline coverage matrix
+        subfield_counts = dict(
+            db.execute(
+                select(AssetAnnotation.subfield, func.count())
+                .where(AssetAnnotation.review_status != "rejected")
+                .group_by(AssetAnnotation.subfield)
+            ).all()
+        )
+        approved_counts = dict(
+            db.execute(
+                select(AssetAnnotation.subfield, func.count())
+                .where(AssetAnnotation.review_status == "approved")
+                .group_by(AssetAnnotation.subfield)
+            ).all()
+        )
+        matrix = []
+        for cat, subjects in constants.VISION_SUBJECTS.items():
+            for sub in subjects:
+                matrix.append(
+                    {
+                        "category": cat,
+                        "subject": sub,
+                        "priority": sub in constants.PRIORITY_SUBJECTS,
+                        "total": subfield_counts.get(sub, 0),
+                        "approved": approved_counts.get(sub, 0),
+                    }
+                )
+
+        recent_runs = db.execute(
+            select(CollectionRun, Site.name)
+            .join(Site, Site.id == CollectionRun.site_id)
+            .order_by(CollectionRun.created_at.desc())
+            .limit(10)
+        ).all()
+        usage_row = db.execute(select(func.count(ModelUsage.id), func.coalesce(func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens), 0))).first()
+
+    return {
+        "assets": total_assets,
+        "sites": total_sites,
+        "site_statuses": site_statuses,
+        "review_statuses": review_statuses,
+        "ai_statuses": ai_statuses,
+        "quality_review": quality_review,
+        "discipline_matrix": matrix,
+        "recent_runs": [
+            {
+                "id": r.id,
+                "site_id": r.site_id,
+                "site_name": sname,
+                "trigger_kind": r.trigger_kind,
+                "status": r.status,
+                "items_ingested": r.items_ingested,
+                "pages_scanned": r.pages_scanned,
+                "summary": r.summary,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r, sname in recent_runs
+        ],
+        "model_calls": int(usage_row[0]) if usage_row else 0,
+        "model_tokens": int(usage_row[1]) if usage_row else 0,
+    }
+
+
+@router.get("/api/v1/meta")
+def meta():
+    return {
+        "version": constants.APP_VERSION,
+        "categories": constants.VISION_SUBJECTS,
+        "priority_subjects": list(constants.PRIORITY_SUBJECTS),
+        "site_statuses": list(constants.SITE_COLLECTION_STATUSES),
+        "ai_states": list(constants.AI_STAGE_STATES),
+        "agent": config.public_profile("agent"),
+        "vision": config.public_profile("vision"),
+        "audit": config.public_profile("audit"),
+        "collector": config.collector_options(),
+        "discovery": discovery_svc.discovery_config(),
+        "sandbox": sandbox_client.check_health(),
+        "prompts": prompts.get_prompts(),
+    }

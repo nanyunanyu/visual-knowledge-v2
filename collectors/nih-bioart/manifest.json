@@ -1,0 +1,11 @@
+{
+  "slug": "nih-bioart",
+  "name": "NIH NIAID BioArt Source",
+  "entry_url": "https://bioart.niaid.nih.gov/discover",
+  "disciplines": ["生物学", "基础医学"],
+  "image_types": "生物医学矢量插图与高清PNG示意图",
+  "license": "Public Domain / CC-BY",
+  "estimated_total": 2500,
+  "media_hosts": ["bioart.niaid.nih.gov"],
+  "strategy_summary": "Next.js RSC filemapping 解析 /bioart/{id} 详情页并提取高清 PNG 文件流接口"
+}

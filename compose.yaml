@@ -1,0 +1,207 @@
+name: visual-knowledge-v2
+
+x-backend-env: &backend_env
+  DATABASE_URL: postgresql://workbench:${V2_DB_PASSWORD:-workbench-v2-dev}@postgres/visual_knowledge_v2
+  CELERY_BROKER_URL: redis://redis:6379/0
+  DATA_DIR: /workbench/data
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-}
+  S3_PREFIX: ${S3_PREFIX:-vk-assets}
+  SANDBOX_URL: http://script-sandbox:8090
+  SANDBOX_AUTH_TOKEN: ${SANDBOX_AUTH_TOKEN:-workbench-sandbox-v2-local}
+  V1_IMAGES_DIR: /workbench/v1-images
+
+x-backend: &backend
+  image: visual-knowledge-v2-backend:local
+  build:
+    context: .
+    dockerfile: deploy/backend.Dockerfile
+    args:
+      WORKBENCH_UID: ${WORKBENCH_UID:-1000}
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    <<: *backend_env
+  volumes:
+    - ${V2_IMAGES_DIR:-./data/images}:/workbench/data/images
+    - ${V2_SECRETS_DIR:-./data/.secrets}:/workbench/data/.secrets
+    - ${V1_IMAGES_DIR:-./data/v1-images-empty}:/workbench/v1-images:ro
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    migrations:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_DB: visual_knowledge_v2
+      POSTGRES_USER: workbench
+      POSTGRES_PASSWORD: ${V2_DB_PASSWORD:-workbench-v2-dev}
+    ports:
+      - "127.0.0.1:${V2_PG_PORT:-15433}:5432"
+    volumes:
+      - postgres_v2_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${V2_REDIS_PORT:-16379}:6379"
+    volumes:
+      - redis_v2_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrations:
+    <<: *backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "-c", "backend/alembic.ini", "upgrade", "head"]
+
+  api:
+    <<: *backend
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+    networks:
+      - default
+      - sandbox_control
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+
+  collector:
+    <<: *backend
+    restart: unless-stopped
+    command: ["celery", "-A", "app.jobs.celery_app", "worker", "-Q", "collection", "-c", "8", "-l", "INFO", "-n", "collection@%h"]
+    init: true
+    security_opt:
+      - seccomp=./deploy/browser-seccomp.json
+    cap_drop: ["ALL"]
+    shm_size: 512m
+    environment:
+      <<: *backend_env
+    networks:
+      - default
+      - sandbox_control
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+      script-sandbox:
+        condition: service_healthy
+
+  vision:
+    <<: *backend
+    restart: unless-stopped
+    command: ["celery", "-A", "app.jobs.celery_app", "worker", "-Q", "vision", "-c", "8", "-l", "INFO", "-n", "vision@%h"]
+    init: true
+
+  maintenance:
+    <<: *backend
+    restart: unless-stopped
+    command: ["celery", "-A", "app.jobs.celery_app", "worker", "-Q", "maintenance", "-c", "1", "-l", "INFO", "-n", "maintenance@%h"]
+    init: true
+
+  beat:
+    <<: *backend
+    restart: unless-stopped
+    command: ["celery", "-A", "app.jobs.celery_app", "beat", "--schedule", "/tmp/vk-v2-beat", "-l", "INFO"]
+
+  egress-proxy:
+    image: visual-knowledge-v2-proxy:local
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: deploy/proxy.Dockerfile
+    init: true
+    read_only: true
+    cap_drop: ["ALL"]
+    environment:
+      ALLOW_PRIVATE_HOSTS: ${ALLOW_PRIVATE_HOSTS:-0}
+    networks:
+      - sandbox_egress
+      - egress_public
+
+  script-sandbox:
+    image: visual-knowledge-v2-sandbox:local
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: deploy/sandbox.Dockerfile
+      args:
+        SANDBOX_UID: ${SANDBOX_UID:-1001}
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g
+    shm_size: 512m
+    cap_drop: ["ALL"]
+    security_opt:
+      - seccomp=./deploy/browser-seccomp.json
+    environment:
+      HOME: /tmp
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      ALL_PROXY: http://egress-proxy:3128
+      NO_PROXY: 127.0.0.1,localhost
+      SANDBOX_AUTH_TOKEN: ${SANDBOX_AUTH_TOKEN:-workbench-sandbox-v2-local}
+      SANDBOX_MAX_CONCURRENCY: ${SANDBOX_MAX_CONCURRENCY:-4}
+    networks:
+      - sandbox_control
+      - sandbox_egress
+    depends_on:
+      - egress-proxy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  frontend:
+    image: visual-knowledge-v2-frontend:local
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: deploy/frontend.Dockerfile
+    environment:
+      AUTH_BASIC_USERS: ${AUTH_BASIC_USERS:-}
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${V2_HTTP_BIND:-127.0.0.1}:${V2_HTTP_PORT:-18081}:80"
+
+volumes:
+  postgres_v2_data:
+  redis_v2_data:
+
+networks:
+  sandbox_control:
+    internal: true
+  sandbox_egress:
+    internal: true
+  egress_public:
+    driver: bridge

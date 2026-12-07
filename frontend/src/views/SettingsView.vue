@@ -137,7 +137,7 @@ onMounted(() => void load());
       <div class="flex items-center gap-2 text-xs">
         <StatusBadge :label="state.sandbox?.available ? '沙盒在线' : '沙盒不可用'" :tone="state.sandbox?.available ? 'emerald' : 'red'" />
         <StatusBadge :label="state.discovery?.search_verified ? '网页搜索已验证' : '网页搜索未验证'" :tone="state.discovery?.search_verified ? 'emerald' : 'amber'" />
-        <button type="button" class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium dark:border-slate-700 dark:bg-slate-900" @click="checkSearch">
+        <button type="button" class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium dark:border-slate-700 dark:bg-slate-900 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="checkSearch">
           测试网页搜索
         </button>
       </div>
@@ -156,9 +156,9 @@ onMounted(() => void load());
         <input v-model="agentForm.sub_agent_model" list="agent-models" placeholder="子 Agent 模型 ID" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <datalist id="agent-models"><option v-for="m in modelsList.agent" :key="m" :value="m" /></datalist>
         <div class="flex gap-2">
-          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700" @click="fetchModels('agent')">拉取模型</button>
-          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700" @click="testConn('agent')">测试</button>
-          <button type="button" class="ml-auto rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500" @click="saveProfile('agent')">保存</button>
+          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="fetchModels('agent')">拉取模型</button>
+          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="testConn('agent')">测试</button>
+          <button type="button" class="ml-auto rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:bg-slate-700 dark:hover:bg-sky-400" @click="saveProfile('agent')">保存</button>
         </div>
       </section>
 
@@ -172,9 +172,9 @@ onMounted(() => void load());
         <input v-model="visionForm.model" list="vision-models" placeholder="视觉模型 ID" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <datalist id="vision-models"><option v-for="m in modelsList.vision" :key="m" :value="m" /></datalist>
         <div class="flex gap-2">
-          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700" @click="fetchModels('vision')">拉取模型</button>
-          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700" @click="testConn('vision')">测试</button>
-          <button type="button" class="ml-auto rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500" @click="saveProfile('vision')">保存</button>
+          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="fetchModels('vision')">拉取模型</button>
+          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="testConn('vision')">测试</button>
+          <button type="button" class="ml-auto rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:bg-slate-700 dark:hover:bg-sky-400" @click="saveProfile('vision')">保存</button>
         </div>
       </section>
 
@@ -188,9 +188,9 @@ onMounted(() => void load());
         <input v-model="auditForm.model" list="audit-models" placeholder="审核模型 ID（可选）" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <datalist id="audit-models"><option v-for="m in modelsList.audit" :key="m" :value="m" /></datalist>
         <div class="flex gap-2">
-          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700" @click="fetchModels('audit')">拉取模型</button>
-          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700" @click="testConn('audit')">测试</button>
-          <button type="button" class="ml-auto rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500" @click="saveProfile('audit')">保存</button>
+          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="fetchModels('audit')">拉取模型</button>
+          <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="testConn('audit')">测试</button>
+          <button type="button" class="ml-auto rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:bg-slate-700 dark:hover:bg-sky-400" @click="saveProfile('audit')">保存</button>
         </div>
       </section>
     </div>
@@ -199,7 +199,7 @@ onMounted(() => void load());
     <section class="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs dark:border-slate-800 dark:bg-slate-900">
       <div class="flex items-center justify-between">
         <h2 class="text-sm font-semibold">全局采集阈值策略</h2>
-        <button type="button" class="rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500" @click="saveCollector">保存策略</button>
+        <button type="button" class="rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:bg-slate-700 dark:hover:bg-sky-400" @click="saveCollector">保存策略</button>
       </div>
       <div class="grid gap-3 md:grid-cols-4">
         <div>
@@ -237,15 +237,15 @@ onMounted(() => void load());
       <div class="flex items-center justify-between">
         <h2 class="text-sm font-semibold">全流程提示词模板配置</h2>
         <div class="flex gap-2">
-          <button type="button" class="rounded border border-slate-200 px-3 py-1 dark:border-slate-700" @click="resetPrompt('')">全部重置默认</button>
-          <button type="button" class="rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500" @click="savePrompts">保存全部提示词</button>
+          <button type="button" class="rounded border border-slate-200 px-3 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="resetPrompt('')">全部重置默认</button>
+          <button type="button" class="rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:bg-slate-700 dark:hover:bg-sky-400" @click="savePrompts">保存全部提示词</button>
         </div>
       </div>
       <div class="grid gap-4 md:grid-cols-2">
         <div v-for="item in state.prompts?.items || []" :key="item.key" class="space-y-1.5 rounded-lg border border-slate-100 p-3 dark:border-slate-800">
           <div class="flex items-center justify-between">
             <span class="font-semibold">{{ item.title }}</span>
-            <button v-if="item.is_custom" type="button" class="text-sky-600 underline" @click="resetPrompt(item.key)">恢复默认</button>
+            <button v-if="item.is_custom" type="button" class="text-sky-600 underline cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:text-sky-800 dark:text-sky-400 dark:hover:text-sky-300" @click="resetPrompt(item.key)">恢复默认</button>
           </div>
           <p class="text-[11px] text-slate-400">{{ item.description }}</p>
           <textarea v-model="promptDrafts[item.key]" rows="5" class="w-full rounded border border-slate-200 p-2 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950" />

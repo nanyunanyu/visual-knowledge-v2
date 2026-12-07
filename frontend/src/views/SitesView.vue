@@ -305,7 +305,7 @@ onMounted(() => void load());
     <!-- Main Sites Table -->
     <div class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
       <div class="overflow-x-auto">
-        <table class="w-full border-collapse text-left text-sm">
+        <table class="w-full min-w-[1100px] border-collapse text-left text-sm">
           <thead class="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-950/60">
             <tr>
               <th class="w-10 px-3 py-3 text-center">
@@ -317,7 +317,7 @@ onMounted(() => void load());
               <th class="px-3 py-3">采集漏斗（入库 / 发现 / 预估）</th>
               <th class="px-3 py-3">脚本与策略</th>
               <th class="px-3 py-3">最近运行</th>
-              <th class="px-3 py-3 text-right">操作</th>
+              <th class="sticky right-0 z-10 w-px whitespace-nowrap bg-slate-50 px-3 py-3 text-right dark:bg-slate-950">操作</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -327,7 +327,7 @@ onMounted(() => void load());
             <tr
               v-for="row in data.items || []"
               :key="row.id"
-              class="hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
+              class="group hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
             >
               <td class="px-3 py-3 text-center">
                 <input
@@ -389,8 +389,8 @@ onMounted(() => void load());
                 <div>{{ fmtDate(row.last_run_at) }}</div>
                 <div v-if="row.active_run" class="mt-0.5 font-medium text-amber-600 dark:text-amber-400">任务运行中</div>
               </td>
-              <td class="px-3 py-3 text-right">
-                <div class="inline-flex items-center gap-1.5">
+              <td class="sticky right-0 z-10 w-px whitespace-nowrap bg-white px-3 py-3 text-right group-hover:bg-slate-50 dark:bg-slate-900 dark:group-hover:bg-slate-800">
+                <div class="inline-flex flex-nowrap items-center gap-1.5 [&>button]:shrink-0">
                   <button
                     v-if="!row.active_adapter && row.collection_status === 'discovered'"
                     type="button"

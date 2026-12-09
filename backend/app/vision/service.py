@@ -651,7 +651,25 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
         raise
 
     # Step 3: Model Audit (+ 1 automatic fix retry if blocked)
-    audit_res = _run_audit(asset_snap, ann_snap, gen, aud_settings)
+    try:
+        with db_session() as db:
+            ann = db.get(AssetAnnotation, asset_id)
+            if ann:
+                ann.ai_stage_state = "audit_running"
+                ann.audit_status = "running"
+                ann.updated_at = utcnow()
+        audit_res = _run_audit(asset_snap, ann_snap, gen, aud_settings)
+    except Exception as exc:
+        msg = config.redact_secrets(str(exc.detail) if isinstance(exc, BusinessError) else str(exc))[:1000]
+        with db_session() as db:
+            ann = db.get(AssetAnnotation, asset_id)
+            if ann:
+                ann.ai_stage_state = "audit_failed"
+                ann.audit_status = "failed"
+                ann.ai_error = msg
+                ann.active_job_id = None
+                ann.updated_at = utcnow()
+        raise
     attempts = 1
     if not audit_res["passed"]:
         try:
@@ -771,7 +789,7 @@ def submit_bulk_ai(payload: AiBatchInput) -> dict[str, Any]:
                 stmt = stmt.where(AssetAnnotation.ai_stage_state == payload.ai_stage_state)
             elif payload.mode in {"pipeline", "generate"}:
                 stmt = stmt.where(
-                    AssetAnnotation.ai_stage_state.in_(("raw_collected", "recognition_pending", "recognition_failed", "generation_failed")),
+                    AssetAnnotation.ai_stage_state.in_(("raw_collected", "recognition_pending", "recognition_failed", "generation_failed", "audit_failed")),
                     AssetAnnotation.edited_by_human.is_(False),
                 )
             else:

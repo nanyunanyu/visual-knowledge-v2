@@ -76,6 +76,63 @@ def test_accept_generation_and_audit_validation():
     assert len(aud_downgraded["blocking_issues"]) == 1
 
 
+def test_pipeline_audit_connection_failure_clears_running_state(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
+    site = create_site(SiteCreateInput(name="Audit Failure Lab", entry_url="https://audit.example.org/", license="CC0"))
+    with db_session() as db:
+        scope_id = db.query(SiteScope).filter(SiteScope.site_id == site["id"]).one().id
+        db.add(CollectionRun(id="run-audit-failure", site_id=site["id"], trigger_kind="manual", status="running"))
+    blob = make_textured_png(560, 420, seed=198)
+    outcome, asset_id = ingest_item_bytes(
+        site_id=site["id"],
+        scope_id=scope_id,
+        run_id="run-audit-failure",
+        adapter_version=1,
+        item={"image_url": "https://audit.example.org/image.png", "title": "Audit failure image"},
+        resolved_url="https://audit.example.org/image.png",
+        blob=blob,
+        check=inspect_image(blob),
+        site_name="Audit Failure Lab",
+        site_license="CC0",
+        target_context={"subject": "基础医学", "topic": "解剖学"},
+        auto_process_ai=False,
+        seen_keys={"url:https://audit.example.org/image.png"},
+    )
+    assert outcome == "collected" and asset_id
+    monkeypatch.setattr(vision_svc, "_vision_model_settings", lambda: ("https://example.org/v1", "key", "vision"))
+    monkeypatch.setattr(vision_svc, "_audit_model_settings", lambda: ("https://example.org/v1", "key", "audit", "low"))
+    monkeypatch.setattr(
+        vision_svc,
+        "_run_screening",
+        lambda *args: {"relevance": "related", "reason": "可识别医学图像", "subject": "基础医学", "image_type": "解剖示意图"},
+    )
+    monkeypatch.setattr(
+        vision_svc,
+        "_run_generation",
+        lambda *args, **kwargs: {
+            "discipline": "健康与医学",
+            "subfield": "基础医学",
+            "image_type": "解剖示意图",
+            "knowledge_point": "解剖结构识别",
+            "description": "知识点解析内容足够长。" * 30,
+            "image_issue": "",
+        },
+    )
+
+    def fail_audit(*args, **kwargs):
+        raise BusinessError(502, "模型连接中断")
+
+    monkeypatch.setattr(vision_svc, "_run_audit", fail_audit)
+    with pytest.raises(BusinessError, match="模型连接中断"):
+        vision_svc.process_asset_pipeline(asset_id, mode="pipeline", job_id="batch-job")
+    with db_session() as db:
+        ann = db.get(AssetAnnotation, asset_id)
+        assert ann is not None
+        assert ann.ai_stage_state == "audit_failed"
+        assert ann.audit_status == "failed"
+        assert ann.active_job_id is None
+        assert "连接中断" in ann.ai_error
+
+
 def test_pipeline_audit_fix_review_and_zip_roundtrip(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
     config.save_profile(
         "vision",

@@ -55,8 +55,7 @@ def annotation_hash(discipline: str, subfield: str, image_type: str, knowledge_p
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _encode_asset_image(storage_key: str, *, edge: int, quality: int) -> str:
-    raw = get_storage().read_bytes(storage_key)
+def _encode_image_bytes(raw: bytes, *, edge: int, quality: int) -> str:
     try:
         with Image.open(io.BytesIO(raw)) as img:
             img.thumbnail((edge, edge))
@@ -65,6 +64,10 @@ def _encode_asset_image(storage_key: str, *, edge: int, quality: int) -> str:
             return base64.b64encode(out.getvalue()).decode("ascii")
     except Exception as exc:
         raise BusinessError(409, f"图片文件读取或缩放失败：{exc}") from exc
+
+
+def _encode_asset_image(storage_key: str, *, edge: int, quality: int) -> str:
+    return _encode_image_bytes(get_storage().read_bytes(storage_key), edge=edge, quality=quality)
 
 
 def _record_usage(*, asset_id: str, site_id: str, stage: str, model: str, usage: dict[str, int], status: str) -> None:
@@ -256,12 +259,22 @@ def _accept_audit(parsed: dict[str, Any]) -> dict[str, Any]:
     return {"passed": passed, "blocking_issues": issues, "summary": summary, "fix_instruction": fix_instruction}
 
 
-def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str, str]) -> dict[str, str]:
-    base, api_key, model = settings
-    encoded = _encode_asset_image(asset.storage_key, edge=1024, quality=78)
+def _asset_context(asset: Asset, ann: AssetAnnotation) -> dict[str, Any]:
     context = dict(ann.target_context_json or {})
     if asset.raw_title:
         context.setdefault("raw_title", asset.raw_title[:200])
+    return context
+
+
+def _run_screening_encoded(
+    encoded: str,
+    context: dict[str, Any],
+    settings: tuple[str, str, str],
+    *,
+    usage_asset_id: str = "",
+    usage_site_id: str = "",
+) -> dict[str, str]:
+    base, api_key, model = settings
     prompt = prompts.render_prompt(
         "vision_recognition",
         {"subjects": "、".join(constants.VISION_CATEGORIES), "context_label": json.dumps(context, ensure_ascii=False)},
@@ -291,23 +304,32 @@ def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str,
     except Exception as exc:
         raise BusinessError(502, f"视觉初筛返回异常：{exc}") from exc
     finally:
-        _record_usage(asset_id=asset.id, site_id=asset.source_site_id or "", stage="recognition", model=model, usage=usage, status=status)
+        _record_usage(asset_id=usage_asset_id, site_id=usage_site_id, stage="recognition", model=model, usage=usage, status=status)
 
 
-def _run_generation(
-    asset: Asset,
-    ann: AssetAnnotation,
+def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str, str]) -> dict[str, str]:
+    encoded = _encode_asset_image(asset.storage_key, edge=1024, quality=78)
+    return _run_screening_encoded(
+        encoded,
+        _asset_context(asset, ann),
+        settings,
+        usage_asset_id=asset.id,
+        usage_site_id=asset.source_site_id or "",
+    )
+
+
+def _run_generation_encoded(
+    encoded: str,
+    context: dict[str, Any],
     settings: tuple[str, str, str],
     *,
     subject: str,
     image_type: str,
     fix_context: dict[str, Any] | None = None,
+    usage_asset_id: str = "",
+    usage_site_id: str = "",
 ) -> dict[str, str]:
     base, api_key, model = settings
-    encoded = _encode_asset_image(asset.storage_key, edge=1600, quality=88)
-    context = dict(ann.target_context_json or {})
-    if asset.raw_title:
-        context.setdefault("raw_title", asset.raw_title[:200])
     classification = json.dumps({"学科": subject, "图像类型": image_type or "专业图像"}, ensure_ascii=False)
     gen_suffix = '\n只返回 JSON：{"supported":true|false,"image_issue":"无或具体图片错误说明","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因"}'
     base_prompt = prompts.render_prompt(
@@ -370,8 +392,8 @@ def _run_generation(
         raise BusinessError(502, f"{problem.reason}（实测 {problem.han} 个汉字）")
     finally:
         _record_usage(
-            asset_id=asset.id,
-            site_id=asset.source_site_id or "",
+            asset_id=usage_asset_id,
+            site_id=usage_site_id,
             stage="audit_fix" if fix_context else "generation",
             model=model,
             usage=usage,
@@ -379,9 +401,38 @@ def _run_generation(
         )
 
 
-def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], settings: tuple[str, str, str, str]) -> dict[str, Any]:
-    base, api_key, model, effort = settings
+def _run_generation(
+    asset: Asset,
+    ann: AssetAnnotation,
+    settings: tuple[str, str, str],
+    *,
+    subject: str,
+    image_type: str,
+    fix_context: dict[str, Any] | None = None,
+) -> dict[str, str]:
     encoded = _encode_asset_image(asset.storage_key, edge=1600, quality=88)
+    return _run_generation_encoded(
+        encoded,
+        _asset_context(asset, ann),
+        settings,
+        subject=subject,
+        image_type=image_type,
+        fix_context=fix_context,
+        usage_asset_id=asset.id,
+        usage_site_id=asset.source_site_id or "",
+    )
+
+
+def _run_audit_encoded(
+    encoded: str,
+    context: dict[str, Any],
+    annotation: dict[str, str],
+    settings: tuple[str, str, str],
+    *,
+    usage_asset_id: str = "",
+    usage_site_id: str = "",
+) -> dict[str, Any]:
+    base, api_key, model, effort = settings
     classification = json.dumps({"大类": annotation["discipline"], "学科": annotation["subfield"], "图像类型": annotation["image_type"]}, ensure_ascii=False)
     ann_payload: dict[str, Any] = {"knowledge_point": annotation["knowledge_point"], "description": annotation["description"]}
     if annotation.get("image_issue"):
@@ -391,7 +442,7 @@ def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], s
         {
             "classification": classification,
             "annotation": json.dumps(ann_payload, ensure_ascii=False),
-            "context_label": json.dumps(ann.target_context_json or {}, ensure_ascii=False),
+            "context_label": json.dumps(context, ensure_ascii=False),
         },
         suffix='\n只返回 JSON：{"passed":true,"blocking_issues":[{"category":"图片有误未指出|知识点错误|过度推理|图文不符|图像不可用","detail":"..."}],"summary":"...","fix_instruction":"..."}',
     )
@@ -408,7 +459,19 @@ def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], s
     except Exception as exc:
         raise BusinessError(502, f"模型审核结果解析失败：{exc}") from exc
     finally:
-        _record_usage(asset_id=asset.id, site_id=asset.source_site_id or "", stage="audit", model=model, usage=usage, status=status)
+        _record_usage(asset_id=usage_asset_id, site_id=usage_site_id, stage="audit", model=model, usage=usage, status=status)
+
+
+def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], settings: tuple[str, str, str, str]) -> dict[str, Any]:
+    encoded = _encode_asset_image(asset.storage_key, edge=1600, quality=88)
+    return _run_audit_encoded(
+        encoded,
+        dict(ann.target_context_json or {}),
+        annotation,
+        settings,
+        usage_asset_id=asset.id,
+        usage_site_id=asset.source_site_id or "",
+    )
 
 
 def _mark_asset_insufficient(
@@ -814,6 +877,190 @@ def _handle_vision_batch(job: dict[str, Any]):
             bj.status = "completed"
             bj.updated_at = utcnow()
     return "completed", "", {"ai_batch_id": ai_batch_id}
+
+
+def analyze_image_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "",
+    mode: Literal["pipeline", "audit"] = "pipeline",
+    target_subject: str = "",
+    annotation: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Stateless vision pipeline for uploaded image bytes (returns 7 CSV fields + audit info)."""
+    vis_settings = None if mode == "audit" else _vision_model_settings()
+    aud_settings = _audit_model_settings()
+
+    if not raw_bytes:
+        raise BusinessError(400, "上传图片为空")
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            fmt = (img.format or "").upper()
+            width, height = img.size
+            img.verify()
+    except Exception as exc:
+        raise BusinessError(400, f"无效的图片文件：{exc}") from exc
+
+    ext = "png" if fmt == "PNG" else "jpg"
+    record_id = sha256[:16]
+    clean_file = filename.strip() or f"{record_id}.{ext}"
+    encoded_1600 = _encode_image_bytes(raw_bytes, edge=1600, quality=88)
+    context: dict[str, Any] = {}
+    if target_subject.strip():
+        context["subject"] = target_subject.strip()
+    if clean_file:
+        context["raw_title"] = clean_file[:200]
+
+    if mode == "audit":
+        ann_in = annotation or {}
+        kp = str(ann_in.get("knowledge_point") or "").strip()
+        desc = str(ann_in.get("description") or "").strip()
+        if not kp or kp == "待生成" or not desc:
+            raise BusinessError(422, "请先填写主知识点与知识点描述再发起模型审核")
+        discipline = str(ann_in.get("discipline") or "待分类").strip() or "待分类"
+        subfield = str(ann_in.get("subfield") or "待分类").strip() or "待分类"
+        image_type = str(ann_in.get("image_type") or "专业图像").strip() or "专业图像"
+        image_issue = str(ann_in.get("image_issue") or "").strip()
+        audit_res = _run_audit_encoded(
+            encoded_1600,
+            context,
+            {
+                "discipline": discipline,
+                "subfield": subfield,
+                "image_type": image_type,
+                "knowledge_point": kp,
+                "description": desc,
+                "image_issue": image_issue,
+            },
+            aud_settings,
+        )
+        return {
+            "id": record_id,
+            "file": clean_file,
+            "width": width,
+            "height": height,
+            "discipline": discipline,
+            "subfield": subfield,
+            "image_type": image_type,
+            "knowledge_point": kp,
+            "description": desc,
+            "image_issue": image_issue,
+            "supported": True,
+            "ai_stage_state": "audit_passed" if audit_res["passed"] else "audit_blocked",
+            "ai_reason": "",
+            "audit_status": "passed" if audit_res["passed"] else "blocked",
+            "audit_summary": audit_res["summary"],
+            "audit_issues": audit_res["blocking_issues"],
+        }
+
+    assert vis_settings is not None
+    encoded_1024 = _encode_image_bytes(raw_bytes, edge=1024, quality=78)
+    scr = _run_screening_encoded(encoded_1024, context, vis_settings)
+    if scr["relevance"] != "related":
+        return {
+            "id": record_id,
+            "file": clean_file,
+            "width": width,
+            "height": height,
+            "discipline": "待分类",
+            "subfield": "待分类",
+            "image_type": "",
+            "knowledge_point": "",
+            "description": "",
+            "image_issue": "",
+            "supported": False,
+            "ai_stage_state": scr["relevance"],
+            "ai_reason": scr["reason"],
+            "audit_status": "pending",
+            "audit_summary": "",
+            "audit_issues": [],
+        }
+
+    subject = scr["subject"]
+    image_type = scr["image_type"] or "专业图像"
+    try:
+        gen = _run_generation_encoded(encoded_1600, context, vis_settings, subject=subject, image_type=image_type)
+    except _UnsupportedImage as exc:
+        return {
+            "id": record_id,
+            "file": clean_file,
+            "width": width,
+            "height": height,
+            "discipline": "待分类",
+            "subfield": "待分类",
+            "image_type": "",
+            "knowledge_point": "",
+            "description": "",
+            "image_issue": exc.image_issue,
+            "supported": False,
+            "ai_stage_state": "uncertain",
+            "ai_reason": exc.reason,
+            "audit_status": "pending",
+            "audit_summary": "",
+            "audit_issues": [],
+        }
+
+    audit_res = _run_audit_encoded(encoded_1600, context, gen, aud_settings)
+    if not audit_res["passed"]:
+        try:
+            gen = _run_generation_encoded(
+                encoded_1600,
+                context,
+                vis_settings,
+                subject=subject,
+                image_type=image_type,
+                fix_context={
+                    "blocking_issues": audit_res["blocking_issues"],
+                    "fix_instruction": audit_res["fix_instruction"],
+                    "draft": {
+                        "knowledge_point": gen["knowledge_point"],
+                        "description": gen["description"],
+                        "image_issue": gen["image_issue"],
+                    },
+                },
+            )
+            audit_res = _run_audit_encoded(encoded_1600, context, gen, aud_settings)
+        except _UnsupportedImage as exc:
+            return {
+                "id": record_id,
+                "file": clean_file,
+                "width": width,
+                "height": height,
+                "discipline": "待分类",
+                "subfield": "待分类",
+                "image_type": "",
+                "knowledge_point": "",
+                "description": "",
+                "image_issue": exc.image_issue,
+                "supported": False,
+                "ai_stage_state": "uncertain",
+                "ai_reason": exc.reason,
+                "audit_status": "pending",
+                "audit_summary": "",
+                "audit_issues": [],
+            }
+        except Exception:
+            pass
+
+    return {
+        "id": record_id,
+        "file": clean_file,
+        "width": width,
+        "height": height,
+        "discipline": gen["discipline"],
+        "subfield": gen["subfield"],
+        "image_type": gen["image_type"],
+        "knowledge_point": gen["knowledge_point"],
+        "description": gen["description"],
+        "image_issue": gen["image_issue"],
+        "supported": True,
+        "ai_stage_state": "audit_passed" if audit_res["passed"] else "audit_blocked",
+        "ai_reason": "",
+        "audit_status": "passed" if audit_res["passed"] else "blocked",
+        "audit_summary": audit_res["summary"],
+        "audit_issues": audit_res["blocking_issues"],
+    }
 
 
 def register_jobs() -> None:

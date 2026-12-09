@@ -400,6 +400,10 @@ def cors_allow_origins() -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def vision_analyze_token() -> str:
+    return os.getenv("VISION_ANALYZE_TOKEN", "").strip()
+
+
 def save_collector_options(payload: CollectorSettingsInput) -> dict[str, Any]:
     if payload.custom_short_edge > payload.custom_long_edge:
         raise BusinessError(422, "自定义分辨率短边不能大于长边")

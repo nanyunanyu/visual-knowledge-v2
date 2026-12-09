@@ -1,11 +1,15 @@
 """Assets query, image serving, manual review, and AI processing routes."""
 from __future__ import annotations
 
+import hmac
 from typing import Literal
 
-from fastapi import APIRouter, Header, Query, Response
+from fastapi import APIRouter, File, Form, Header, Query, Response, UploadFile
+from starlette.concurrency import run_in_threadpool
 
+from .. import config, constants
 from ..assets import service as assets_svc
+from ..errors import BusinessError
 from ..vision import service as vision_svc
 
 router = APIRouter(prefix="/api/v1")
@@ -128,3 +132,44 @@ def list_ai_jobs():
 @router.post("/assets/ai/jobs/{ai_batch_id}/cancel")
 def cancel_ai_job(ai_batch_id: str):
     return vision_svc.cancel_ai_batch(ai_batch_id)
+
+
+@router.post("/vision/analyze-image")
+async def analyze_image_stateless(
+    file: UploadFile = File(...),
+    mode: Literal["pipeline", "audit"] = Form("pipeline"),
+    target_subject: str = Form(""),
+    discipline: str = Form(""),
+    subfield: str = Form(""),
+    image_type: str = Form(""),
+    knowledge_point: str = Form(""),
+    description: str = Form(""),
+    x_vision_token: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+):
+    expected = config.vision_analyze_token()
+    if expected:
+        supplied = (x_vision_token or "").strip()
+        if not supplied and authorization and authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        if not supplied or not hmac.compare_digest(supplied, expected):
+            raise BusinessError(401, "未授权访问视觉分析接口")
+
+    max_bytes = min(constants.MAX_IMAGE_DOWNLOAD_MIB, 30) * constants.MIB
+    raw = await file.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise BusinessError(413, "上传图片过大（上限 30 MiB）")
+    return await run_in_threadpool(
+        vision_svc.analyze_image_bytes,
+        raw,
+        filename=file.filename or "",
+        mode=mode,
+        target_subject=target_subject,
+        annotation={
+            "discipline": discipline,
+            "subfield": subfield,
+            "image_type": image_type,
+            "knowledge_point": knowledge_point,
+            "description": description,
+        },
+    )

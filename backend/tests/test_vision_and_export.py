@@ -10,8 +10,10 @@ from pathlib import Path
 
 import pytest
 from fastapi import UploadFile
+from fastapi.testclient import TestClient
 
 from app import config, prompts
+from app.main import app
 from app.assets.export import export_delivery_zip_stream
 from app.assets.quality import inspect_image
 from app.assets.service import (
@@ -233,8 +235,17 @@ def test_generation_rejects_unsuitable_image_as_uncertain(isolated_env: Path, mo
     )
     assert "风景照" in rendered
     assert "建筑外观照" in rendered
+    assert "不清晰" in rendered
+    assert "无法有效识别" in rendered
     assert "不足以生成知识点" in rendered
     assert "supported=false" in rendered
+
+    rec_rendered = prompts.render_prompt(
+        "vision_recognition",
+        {"subjects": "建筑与工程", "context_label": "{}"},
+    )
+    assert "不清晰" in rec_rendered
+    assert "无法有效识别" in rec_rendered
 
     with pytest.raises(vision_svc._UnsupportedImage) as exc_info:
         vision_svc._accept_generation(
@@ -335,3 +346,66 @@ def test_generation_rejects_unsuitable_image_as_uncertain(isolated_env: Path, mo
         assert ann2.knowledge_point == "待生成"
         assert ann2.description == ""
         assert site_row is not None and site_row.filtered_vision_count == 2
+
+
+def test_stateless_analyze_image_endpoint(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
+    config.save_profile(
+        "vision",
+        config.VisionSettingsInput(
+            base_url="https://api.example.com/v1",
+            model="vision-test-v1",
+            api_key="sk-test-secret-key",
+        ),
+    )
+
+    def _msg(payload_dict: dict) -> dict:
+        return {"output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload_dict, ensure_ascii=False)}]}]}
+
+    calls = [
+        _msg({"relevance": "related", "reason": "清晰的心脏血管解剖图谱，结构标志完整", "subject": "基础医学", "image_type": "解剖示意图"}),
+        _msg({"supported": True, "image_issue": "无", "knowledge_point": "主动脉弓三大分支解剖位置", "image_evidence": LONG_EVIDENCE, "explanation": LONG_EXPLANATION}),
+        _msg({"passed": True, "blocking_issues": [], "summary": "图文高度一致", "fix_instruction": ""}),
+    ]
+    monkeypatch.setattr(vision_svc, "_call_vision_responses", lambda *a, **kw: calls.pop(0))
+
+    client = TestClient(app)
+    blob = make_textured_png(560, 420, seed=77)
+    r = client.post(
+        "/api/v1/vision/analyze-image",
+        files={"file": ("heart_arch.png", blob, "image/png")},
+        data={"mode": "pipeline"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["supported"] is True
+    assert body["file"] == "heart_arch.png"
+    assert len(body["id"]) == 16
+    assert body["discipline"] == "健康与医学"
+    assert body["subfield"] == "基础医学"
+    assert body["image_type"] == "解剖示意图"
+    assert body["knowledge_point"] == "主动脉弓三大分支解剖位置"
+    assert body["audit_status"] == "passed"
+    assert not calls
+
+    # Optional token protection
+    monkeypatch.setenv("VISION_ANALYZE_TOKEN", "secret-vision-token")
+    r_unauth = client.post(
+        "/api/v1/vision/analyze-image",
+        files={"file": ("heart_arch.png", blob, "image/png")},
+        data={"mode": "audit", "discipline": "健康与医学", "subfield": "基础医学", "knowledge_point": "测试知识点", "description": LONG_EXPLANATION},
+    )
+    assert r_unauth.status_code == 401
+
+    monkeypatch.setattr(
+        vision_svc,
+        "_call_vision_responses",
+        lambda *a, **kw: _msg({"passed": True, "blocking_issues": [], "summary": "审核通过", "fix_instruction": ""}),
+    )
+    r_auth = client.post(
+        "/api/v1/vision/analyze-image",
+        headers={"X-Vision-Token": "secret-vision-token"},
+        files={"file": ("heart_arch.png", blob, "image/png")},
+        data={"mode": "audit", "discipline": "健康与医学", "subfield": "基础医学", "knowledge_point": "测试知识点", "description": LONG_EXPLANATION},
+    )
+    assert r_auth.status_code == 200
+    assert r_auth.json()["audit_status"] == "passed"

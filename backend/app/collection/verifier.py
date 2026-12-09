@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from .. import config, constants
+from .. import config, constants, jobs
 from ..assets import quality as img_quality
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Site, SiteAdapter, SiteScope
@@ -86,6 +87,7 @@ def dry_run_verify_script(
     entry_url: str | None = None,
     scope_key: str = "default",
     cursor: str = "",
+    progress_cb: Callable[..., None] | None = None,
 ) -> dict[str, Any]:
     """Run strict dry-run verification without mutating active adapter unless requested."""
     sandbox_client.validate_script(script_code)
@@ -104,6 +106,8 @@ def dry_run_verify_script(
     options = config.collector_options()
 
     # Run 1: Trial slice (up to 2 pages, 15 items)
+    if progress_cb:
+        progress_cb("verify_run1", "四重验证 1/4：正在沙盒试采第 1 轮页面...", 1, 4, None)
     run1 = sandbox_client.run_script(
         script_code,
         entry_url=target_url,
@@ -130,6 +134,8 @@ def dry_run_verify_script(
         detail = errs[0].get("message") if errs else (run1.get("stderr") or "").strip()[:400]
         raise BusinessError(422, f"脚本试采未产出任何条目：{detail or '0 items'}")
 
+    if progress_cb:
+        progress_cb("verify_samples", f"四重验证 2/4：正在下载并质检 {min(len(items1), 5)} 个样本图片...", 2, 4, None)
     sample_checks = _check_samples(items1, options=options, creds_headers=creds_headers, creds_cookies=creds_cookies, limit=5)
     valid_samples = [s for s in sample_checks if s["valid"]]
 
@@ -141,6 +147,8 @@ def dry_run_verify_script(
 
     if not exhausted1 and next_cursor and next_cursor != cursor:
         cursor_test["tested"] = True
+        if progress_cb:
+            progress_cb("verify_cursor", "四重验证 3/4：正在校验 Cursor 断点续采语义...", 3, 4, None)
         run2 = sandbox_client.run_script(
             script_code,
             entry_url=target_url,
@@ -207,12 +215,15 @@ def verify_and_save_script(
     manifest: dict[str, Any] | None = None,
     fallback_script: str = "",
     activate_on_pass: bool = True,
+    progress_cb: Callable[..., None] | None = None,
 ) -> dict[str, Any]:
-    report = dry_run_verify_script(site_id, script_code=script_code)
+    report = dry_run_verify_script(site_id, script_code=script_code, progress_cb=progress_cb)
     chosen_code = script_code
     if report["verification_status"] == "draft" and fallback_script and fallback_script != script_code:
         try:
-            fallback_report = dry_run_verify_script(site_id, script_code=fallback_script)
+            if progress_cb:
+                progress_cb("verify_run1", "主脚本样本未达标，正在验证候选历史脚本...", 1, 4, None)
+            fallback_report = dry_run_verify_script(site_id, script_code=fallback_script, progress_cb=progress_cb)
             if fallback_report["valid_sample_count"] > report["valid_sample_count"]:
                 chosen_code = fallback_script
                 report = fallback_report
@@ -224,9 +235,12 @@ def verify_and_save_script(
         reasons = "; ".join(s["reason"] for s in report["sample_checks"] if s.get("reason"))
         raise BusinessError(422, f"脚本试采样本未通过图片下载或质量验证：{reasons or '无合格样图'}")
 
+    if progress_cb:
+        progress_cb("saving", "四重验证 4/4：正在保存脚本版本并更新站点状态...", 4, 4, None)
     sha = hashlib.sha256(chosen_code.encode("utf-8")).hexdigest()
     with db_session() as db:
         advisory_lock(db, f"site:{site_id}")
+        jobs.verify_lease(db)
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
             raise BusinessError(404, "站点不存在")
@@ -250,6 +264,7 @@ def verify_and_save_script(
             site.active_adapter_id = ad.id
             if site.collection_status in {"discovered", "mapped", "blocked", "suspect_incomplete"}:
                 site.collection_status = "script_ready"
+                site.exhaustion_reason = ""
             site.last_error = ""
             site.updated_at = utcnow()
         elif ver_status == "suspect":

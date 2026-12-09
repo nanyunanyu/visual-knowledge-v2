@@ -14,6 +14,7 @@ from ..db import advisory_lock, db_session, utcnow
 from ..db.models import (
     AssetObservation,
     CollectionRun,
+    Job,
     Site,
     SiteAdapter,
     SiteAlias,
@@ -22,6 +23,9 @@ from ..db.models import (
 )
 from ..errors import BusinessError
 from . import url_utils
+
+SITE_JOB_KINDS = ("site_map", "site_author", "site_collect")
+PREP_JOB_KINDS = ("site_map", "site_author")
 
 
 class SiteCreateInput(BaseModel):
@@ -202,6 +206,28 @@ def _run_dict(run: CollectionRun) -> dict[str, Any]:
     }
 
 
+def _job_summary(job: Job | None) -> dict[str, Any] | None:
+    if not job:
+        return None
+    progress = (
+        job.result.get("progress")
+        if isinstance(job.result, dict) and job.status == "running" and isinstance(job.result.get("progress"), dict)
+        else None
+    )
+    return {
+        "id": job.id,
+        "kind": job.kind,
+        "status": job.status,
+        "run_id": job.run_id,
+        "total": job.total,
+        "processed": job.processed,
+        "progress": progress,
+        "error": job.error,
+        "created_at": job.created_at.isoformat(),
+        "updated_at": job.updated_at.isoformat(),
+    }
+
+
 def ensure_default_scope(session, site: Site) -> SiteScope:
     existing = session.scalar(select(SiteScope).where(SiteScope.site_id == site.id).order_by(SiteScope.created_at))
     if existing:
@@ -320,6 +346,8 @@ def list_sites(
         scope_stats: dict[str, dict[str, int]] = {}
         active_runs: dict[str, CollectionRun] = {}
         latest_runs: dict[str, CollectionRun] = {}
+        active_jobs: dict[str, Job] = {}
+        latest_prep_jobs: dict[str, Job] = {}
 
         if site_ids:
             adapter_ids = [s.active_adapter_id for s in sites if s.active_adapter_id]
@@ -343,6 +371,23 @@ def list_sites(
                 if run.site_id not in latest_runs:
                     latest_runs[run.site_id] = run
 
+            for job in db.scalars(
+                select(Job)
+                .where(Job.site_id.in_(site_ids), Job.kind.in_(SITE_JOB_KINDS), Job.status.in_(("queued", "running")))
+                .order_by(Job.created_at.desc(), Job.id.desc())
+            ).all():
+                if job.site_id and job.site_id not in active_jobs:
+                    active_jobs[job.site_id] = job
+
+            for job in db.scalars(
+                select(Job)
+                .where(Job.site_id.in_(site_ids), Job.kind.in_(PREP_JOB_KINDS))
+                .distinct(Job.site_id)
+                .order_by(Job.site_id, Job.created_at.desc(), Job.id.desc())
+            ).all():
+                if job.site_id:
+                    latest_prep_jobs[job.site_id] = job
+
         items = []
         for s in sites:
             d = _site_dict(s)
@@ -350,6 +395,8 @@ def list_sites(
             d["scope_stats"] = scope_stats.get(s.id, {"total": 0, "exhausted": 0, "partial": 0, "pending": 0, "failed": 0})
             d["active_run"] = _run_dict(active_runs[s.id]) if s.id in active_runs else None
             d["latest_run"] = _run_dict(latest_runs[s.id]) if s.id in latest_runs else None
+            d["active_job"] = _job_summary(active_jobs.get(s.id))
+            d["latest_prep_job"] = _job_summary(latest_prep_jobs.get(s.id))
             items.append(d)
 
         return {"items": items, "total": total, "categories": categories, "status_counts": status_counts}
@@ -363,6 +410,18 @@ def get_site_detail(site_id: str) -> dict[str, Any]:
         scopes = db.scalars(select(SiteScope).where(SiteScope.site_id == site_id).order_by(SiteScope.created_at, SiteScope.scope_key)).all()
         adapters = db.scalars(select(SiteAdapter).where(SiteAdapter.site_id == site_id).order_by(SiteAdapter.version.desc())).all()
         runs = db.scalars(select(CollectionRun).where(CollectionRun.site_id == site_id).order_by(CollectionRun.created_at.desc()).limit(30)).all()
+        active_job = db.scalar(
+            select(Job)
+            .where(Job.site_id == site_id, Job.kind.in_(SITE_JOB_KINDS), Job.status.in_(("queued", "running")))
+            .order_by(Job.created_at.desc(), Job.id.desc())
+            .limit(1)
+        )
+        prep_jobs = db.scalars(
+            select(Job)
+            .where(Job.site_id == site_id, Job.kind.in_(PREP_JOB_KINDS))
+            .order_by(Job.created_at.desc(), Job.id.desc())
+            .limit(20)
+        ).all()
         observations = dict(
             db.execute(select(AssetObservation.outcome, func.count()).where(AssetObservation.site_id == site_id).group_by(AssetObservation.outcome)).all()
         )
@@ -380,6 +439,9 @@ def get_site_detail(site_id: str) -> dict[str, Any]:
             for ad in adapters
         ]
         data["runs"] = [_run_dict(r) for r in runs]
+        data["active_job"] = _job_summary(active_job)
+        data["latest_prep_job"] = _job_summary(prep_jobs[0]) if prep_jobs else None
+        data["prep_jobs"] = [_job_summary(j) for j in prep_jobs]
         data["observation_counts"] = observations
         return data
 

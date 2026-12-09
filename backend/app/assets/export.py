@@ -28,12 +28,12 @@ def export_delivery_zip_stream(batch_id: str) -> Iterator[bytes]:
             .where(
                 Asset.delivery_batch_id == batch_id,
                 Asset.quality == "pass",
-                AssetAnnotation.review_status == "approved",
+                AssetAnnotation.audit_status == "passed",
             )
             .order_by(Asset.id)
         ).all()
         if not rows:
-            raise BusinessError(409, "该交付批次暂无已通过质检和人工审核的记录")
+            raise BusinessError(409, "该交付批次暂无已通过质检和模型审核的记录")
         items = [
             {
                 "id": a.id,

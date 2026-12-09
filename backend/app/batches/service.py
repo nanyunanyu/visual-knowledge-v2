@@ -55,7 +55,15 @@ def create_project(payload: ProjectInput) -> dict[str, Any]:
         return {"id": p.id, "name": p.name, "batch_count": 0}
 
 
-def list_delivery_batches(*, archived: bool = False, project_id: str = "") -> list[dict[str, Any]]:
+def list_delivery_batches(
+    *,
+    archived: bool = False,
+    project_id: str = "",
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    limit = min(max(limit, 1), 500)
+    offset = max(offset, 0)
     with db_session() as db:
         stmt = select(DeliveryBatch, Project.name).join(Project, Project.id == DeliveryBatch.project_id)
         if archived:
@@ -64,22 +72,39 @@ def list_delivery_batches(*, archived: bool = False, project_id: str = "") -> li
             stmt = stmt.where(DeliveryBatch.archived_at.is_(None))
         if project_id:
             stmt = stmt.where(DeliveryBatch.project_id == project_id)
-        batches = db.execute(stmt.order_by(DeliveryBatch.created_at.desc())).all()
+        total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+        batches = db.execute(stmt.order_by(DeliveryBatch.created_at.desc()).limit(limit).offset(offset)).all()
         ids = [b.id for b, _ in batches]
         counts_map: dict[str, dict[str, int]] = {}
         if ids:
-            for bid, rev_status, qual, cnt in db.execute(
-                select(Asset.delivery_batch_id, AssetAnnotation.review_status, Asset.quality, func.count())
+            for bid, rev_status, aud_status, qual, cnt in db.execute(
+                select(
+                    Asset.delivery_batch_id,
+                    AssetAnnotation.review_status,
+                    AssetAnnotation.audit_status,
+                    Asset.quality,
+                    func.count(),
+                )
                 .join(AssetAnnotation, AssetAnnotation.asset_id == Asset.id)
                 .where(Asset.delivery_batch_id.in_(ids))
-                .group_by(Asset.delivery_batch_id, AssetAnnotation.review_status, Asset.quality)
+                .group_by(
+                    Asset.delivery_batch_id,
+                    AssetAnnotation.review_status,
+                    AssetAnnotation.audit_status,
+                    Asset.quality,
+                )
             ).all():
-                bucket = counts_map.setdefault(bid, {"total": 0, "approved": 0, "pending": 0, "rejected": 0, "exportable": 0})
+                bucket = counts_map.setdefault(
+                    bid,
+                    {"total": 0, "approved": 0, "pending": 0, "rejected": 0, "audit_passed": 0, "exportable": 0},
+                )
                 bucket["total"] += cnt
                 bucket[rev_status] = bucket.get(rev_status, 0) + cnt
-                if rev_status == "approved" and qual == "pass":
+                if aud_status == "passed":
+                    bucket["audit_passed"] += cnt
+                if aud_status == "passed" and qual == "pass":
                     bucket["exportable"] += cnt
-        return [
+        items = [
             {
                 "id": b.id,
                 "project_id": b.project_id,
@@ -89,10 +114,14 @@ def list_delivery_batches(*, archived: bool = False, project_id: str = "") -> li
                 "description": b.description,
                 "archived_at": b.archived_at.isoformat() if b.archived_at else None,
                 "created_at": b.created_at.isoformat(),
-                **counts_map.get(b.id, {"total": 0, "approved": 0, "pending": 0, "rejected": 0, "exportable": 0}),
+                **counts_map.get(
+                    b.id,
+                    {"total": 0, "approved": 0, "pending": 0, "rejected": 0, "audit_passed": 0, "exportable": 0},
+                ),
             }
             for b, pname in batches
         ]
+        return {"items": items, "total": total}
 
 
 def create_delivery_batch(payload: DeliveryBatchCreateInput) -> dict[str, Any]:

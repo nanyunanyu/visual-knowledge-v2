@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 from .. import config
@@ -59,13 +60,41 @@ class ProbeToolbox:
     MAX_PROBES = 16
     MAX_TESTS = 6
 
-    def __init__(self, *, entry_url: str, credentials: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        *,
+        entry_url: str,
+        credentials: dict[str, Any] | None = None,
+        progress_cb: Callable[..., None] | None = None,
+        stage: str = "agent",
+    ):
         self.entry_url = entry_url
         self.credentials = credentials or {}
+        self.progress_cb = progress_cb
+        self.stage = stage
+        self.current_turn = 0
+        self.max_turns = 22
         self.probe_calls = 0
         self.test_calls = 0
         self.visited_urls: list[str] = []
         self.last_passing_script = ""
+
+    def _emit(self, detail: str, tool: str) -> None:
+        if not self.progress_cb:
+            return
+        self.progress_cb(
+            self.stage,
+            detail,
+            self.current_turn or None,
+            self.max_turns or None,
+            {
+                "turn": self.current_turn,
+                "max_turns": self.max_turns,
+                "probe_calls": self.probe_calls,
+                "test_calls": self.test_calls,
+                "tool": tool,
+            },
+        )
 
     def definitions(self, *, include_test_script: bool) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = [
@@ -137,6 +166,7 @@ class ProbeToolbox:
             self.probe_calls += 1
             url = str(args.get("url") or self.entry_url)
             self.visited_urls.append(url)
+            self._emit(f"正在 HTTP 探测结构（{self.probe_calls}/{self.MAX_PROBES}）：{url[:80]}", "probe_http")
             return sandbox_client.probe_http(
                 url,
                 method=str(args.get("method") or "GET"),
@@ -151,6 +181,7 @@ class ProbeToolbox:
             self.probe_calls += 1
             url = str(args.get("url") or self.entry_url)
             self.visited_urls.append(url)
+            self._emit(f"正在浏览器渲染探测（{self.probe_calls}/{self.MAX_PROBES}）：{url[:80]}", "probe_browser")
             return sandbox_client.probe_browser(
                 url,
                 wait_ms=int(args.get("wait_ms") or 2000),
@@ -165,6 +196,7 @@ class ProbeToolbox:
                 return {"error": f"已达到试跑次数上限（{self.MAX_TESTS} 次），请返回最终脚本结果"}
             self.test_calls += 1
             code = str(args.get("script_code") or "")
+            self._emit(f"正在沙盒试跑候选脚本（第 {self.test_calls}/{self.MAX_TESTS} 次）...", "test_collector_script")
             res = sandbox_client.run_script(
                 code,
                 entry_url=str(args.get("entry_url") or self.entry_url),
@@ -204,6 +236,8 @@ def run_agent_tool_loop(
     include_test_script: bool,
     model_role: str = "sub",
     max_turns: int = 22,
+    progress_cb: Callable[..., None] | None = None,
+    stage: str = "",
 ) -> dict[str, Any]:
     prof = config.profile("agent")
     if not prof["api_key"]:
@@ -218,8 +252,27 @@ def run_agent_tool_loop(
     effort = config.agent_reasoning_effort()
     tools = toolbox.definitions(include_test_script=include_test_script)
     conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+    cb = progress_cb or toolbox.progress_cb
+    effective_stage = stage or toolbox.stage
+    action_label = "AI 脚本编写" if include_test_script else "AI 结构盘点"
 
-    for _ in range(max_turns):
+    for turn in range(1, max_turns + 1):
+        toolbox.current_turn = turn
+        toolbox.max_turns = max_turns
+        if cb:
+            extra = f"，试跑 {toolbox.test_calls} 次" if include_test_script else ""
+            cb(
+                effective_stage,
+                f"{action_label}第 {turn}/{max_turns} 轮推理中（已探测 {toolbox.probe_calls} 次{extra}）...",
+                turn,
+                max_turns,
+                {
+                    "turn": turn,
+                    "max_turns": max_turns,
+                    "probe_calls": toolbox.probe_calls,
+                    "test_calls": toolbox.test_calls,
+                },
+            )
         body = {
             "model": model,
             "input": conversation,

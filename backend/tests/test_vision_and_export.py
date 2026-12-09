@@ -11,14 +11,21 @@ from pathlib import Path
 import pytest
 from fastapi import UploadFile
 
-from app import config
+from app import config, prompts
 from app.assets.export import export_delivery_zip_stream
 from app.assets.quality import inspect_image
-from app.assets.service import AssetEditInput, AssetReviewInput, edit_annotation, review_asset
+from app.assets.service import (
+    AssetEditInput,
+    AssetMetadataInput,
+    AssetReviewInput,
+    edit_annotation,
+    review_asset,
+    update_asset_metadata,
+)
 from app.batches.service import DeliveryBatchCreateInput, ProjectInput, create_delivery_batch, create_project, import_dataset_zip
 from app.collection.ingest import ingest_item_bytes
 from app.db import db_session
-from app.db.models import Asset, AssetAnnotation, CollectionRun, SiteScope
+from app.db.models import Asset, AssetAnnotation, CollectionRun, Site, SiteScope
 from app.errors import BusinessError
 from app.sites.service import SiteCreateInput, create_site
 from app.vision import service as vision_svc
@@ -128,7 +135,7 @@ def test_pipeline_audit_fix_review_and_zip_roundtrip(isolated_env: Path, monkeyp
         assert ann.audit_status == "passed"
         assert ann.audit_attempts == 2
 
-    # Human edit resets audit_status to pending when text changes; review approves & assigns to batch
+    # Human edit resets audit_status to pending when text changes
     edited = edit_annotation(
         asset_id,
         AssetEditInput(
@@ -141,6 +148,20 @@ def test_pipeline_audit_fix_review_and_zip_roundtrip(isolated_env: Path, monkeyp
     )
     assert edited["audit_status"] == "pending"
 
+    # Provenance & quality can be updated independently via metadata endpoint without manual review
+    meta_updated = update_asset_metadata(
+        asset_id,
+        AssetMetadataInput(
+            source_name="NIH BioArt",
+            source_url="https://bioart.example.org/heart.png",
+            license="CC0",
+            license_verified=True,
+        ),
+    )
+    assert meta_updated["source_name"] == "NIH BioArt"
+    assert meta_updated["license_verified"] is True
+
+    # Legacy review endpoint still remains backward-compatible
     reviewed = review_asset(
         asset_id,
         AssetReviewInput(
@@ -156,6 +177,19 @@ def test_pipeline_audit_fix_review_and_zip_roundtrip(isolated_env: Path, monkeyp
 
     proj = create_project(ProjectInput(name="Medical Atlas Batch"))
     batch = create_delivery_batch(DeliveryBatchCreateInput(name="Cardiology Export #1", project_id=proj["id"], asset_ids=[asset_id]))
+
+    # Export requires quality=pass AND audit_status=passed (manual review alone is insufficient)
+    with pytest.raises(BusinessError, match="模型审核"):
+        b"".join(export_delivery_zip_stream(batch["id"]))
+
+    # Re-run audit after human edit so audit_status becomes passed
+    monkeypatch.setattr(
+        vision_svc,
+        "_call_vision_responses",
+        lambda *a, **kw: _msg({"passed": True, "blocking_issues": [], "summary": "校订后审核通过", "fix_instruction": ""}),
+    )
+    audit_res = vision_svc.process_asset_pipeline(asset_id, mode="audit")
+    assert audit_res["audit_status"] == "passed"
 
     zip_bytes = b"".join(export_delivery_zip_stream(batch["id"]))
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
@@ -190,3 +224,114 @@ def test_pipeline_audit_fix_review_and_zip_roundtrip(isolated_env: Path, monkeyp
     with db_session() as db:
         imp_asset = db.get(Asset, "imported-roundtrip-001")
         assert imp_asset is not None and imp_asset.quality == "review"  # Marked review because exact duplicate sha256 exists
+
+
+def test_generation_rejects_unsuitable_image_as_uncertain(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
+    rendered = prompts.render_prompt(
+        "vision_generation",
+        {"classification": '{"学科":"建筑与工程","图像类型":"建筑外观照"}', "context_label": "{}"},
+    )
+    assert "风景照" in rendered
+    assert "建筑外观照" in rendered
+    assert "不足以生成知识点" in rendered
+    assert "supported=false" in rendered
+
+    with pytest.raises(vision_svc._UnsupportedImage) as exc_info:
+        vision_svc._accept_generation(
+            {"supported": False, "image_issue": "无", "knowledge_point": "", "image_evidence": "", "explanation": "", "reason": "普通建筑外观照缺乏专业构造细节"},
+            "建筑与工程",
+            "建筑外观照",
+        )
+    assert "普通建筑外观照缺乏专业构造细节" in exc_info.value.reason
+
+    config.save_profile(
+        "vision",
+        config.VisionSettingsInput(
+            base_url="https://api.example.com/v1",
+            model="vision-test-v1",
+            api_key="sk-test-secret-key",
+        ),
+    )
+    site = create_site(SiteCreateInput(name="Arch Gallery", entry_url="https://arch.example.org/", license="CC0", target_subject="建筑与工程"))
+    site_id = site["id"]
+    with db_session() as db:
+        scope_id = db.query(SiteScope).filter(SiteScope.site_id == site_id).one().id
+        db.add(CollectionRun(id="run-arch-1", site_id=site_id, trigger_kind="manual", status="running"))
+
+    def _msg(payload_dict: dict) -> dict:
+        return {"output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload_dict, ensure_ascii=False)}]}]}
+
+    # Case 1: Screening passes as related, then generation judges it insufficient (supported=false)
+    blob1 = make_textured_png(560, 420, seed=101)
+    _, asset1 = ingest_item_bytes(
+        site_id=site_id,
+        scope_id=scope_id,
+        run_id="run-arch-1",
+        adapter_version=1,
+        item={"image_url": "https://arch.example.org/facade.png", "title": "Building Exterior"},
+        resolved_url="https://arch.example.org/facade.png",
+        blob=blob1,
+        check=inspect_image(blob1),
+        site_name="Arch Gallery",
+        site_license="CC0",
+        target_context={"subject": "建筑与工程"},
+        auto_process_ai=False,
+        seen_keys={"url:https://arch.example.org/facade.png"},
+    )
+    assert asset1
+    calls_1 = [
+        _msg({"relevance": "related", "reason": "建筑工程相关实景图片，需要进一步判断结构细节", "subject": "建筑与工程", "image_type": "建筑外观照"}),
+        _msg({"supported": False, "image_issue": "无", "knowledge_point": "", "image_evidence": "", "explanation": "", "reason": "该图为普通建筑外观照，缺乏结构剖面或构造标注，不足以生成知识点"}),
+    ]
+    monkeypatch.setattr(vision_svc, "_call_vision_responses", lambda *a, **kw: calls_1.pop(0))
+    res1 = vision_svc.process_asset_pipeline(asset1, mode="pipeline")
+    assert res1["ai_stage_state"] == "uncertain"
+    assert not calls_1
+    with db_session() as db:
+        ann1 = db.get(AssetAnnotation, asset1)
+        site_row = db.get(Site, site_id)
+        assert ann1 is not None
+        assert ann1.ai_stage_state == "uncertain"
+        assert "建筑外观照" in ann1.ai_reason
+        assert ann1.ai_error == ""
+        assert ann1.knowledge_point == "待生成"
+        assert ann1.subfield == "待分类"
+        assert site_row is not None and site_row.filtered_vision_count == 1
+
+    # Case 2: Audit blocks draft, then audit_fix concludes supported=false
+    blob2 = make_textured_png(560, 420, seed=102)
+    _, asset2 = ingest_item_bytes(
+        site_id=site_id,
+        scope_id=scope_id,
+        run_id="run-arch-1",
+        adapter_version=1,
+        item={"image_url": "https://arch.example.org/scenery.png", "title": "Mountain Landscape"},
+        resolved_url="https://arch.example.org/scenery.png",
+        blob=blob2,
+        check=inspect_image(blob2),
+        site_name="Arch Gallery",
+        site_license="CC0",
+        target_context={"subject": "地理学"},
+        auto_process_ai=False,
+        seen_keys={"url:https://arch.example.org/scenery.png"},
+    )
+    assert asset2
+    calls_2 = [
+        _msg({"relevance": "related", "reason": "地理地貌相关景观图片，需要进一步核验细节", "subject": "地理学", "image_type": "风景照"}),
+        _msg({"supported": True, "image_issue": "无", "knowledge_point": "山地地貌演化特征", "image_evidence": LONG_EVIDENCE, "explanation": LONG_EXPLANATION}),
+        _msg({"passed": False, "blocking_issues": [{"category": "图像不可用", "detail": "普通风景照无法推出具体地貌规律"}], "summary": "画面仅展示普通风景", "fix_instruction": "若无客观依据请判定不足以生成"}),
+        _msg({"supported": False, "image_issue": "无", "knowledge_point": "", "image_evidence": "", "explanation": "", "reason": "该图为普通风景照，缺乏可检验的地质或地理标注，不足以生成知识点"}),
+    ]
+    monkeypatch.setattr(vision_svc, "_call_vision_responses", lambda *a, **kw: calls_2.pop(0))
+    res2 = vision_svc.process_asset_pipeline(asset2, mode="pipeline")
+    assert res2["ai_stage_state"] == "uncertain"
+    assert not calls_2
+    with db_session() as db:
+        ann2 = db.get(AssetAnnotation, asset2)
+        site_row = db.get(Site, site_id)
+        assert ann2 is not None
+        assert ann2.ai_stage_state == "uncertain"
+        assert "风景照" in ann2.ai_reason
+        assert ann2.knowledge_point == "待生成"
+        assert ann2.description == ""
+        assert site_row is not None and site_row.filtered_vision_count == 2

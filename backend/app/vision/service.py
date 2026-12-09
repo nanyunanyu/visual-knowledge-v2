@@ -30,6 +30,13 @@ class _DraftProblem(Exception):
         self.draft = draft
 
 
+class _UnsupportedImage(Exception):
+    def __init__(self, reason: str, image_issue: str = ""):
+        super().__init__(reason)
+        self.reason = reason
+        self.image_issue = image_issue
+
+
 def _han_count(value: str) -> int:
     return len(re.findall(r"[\u4e00-\u9fff]", value))
 
@@ -148,12 +155,29 @@ def _parse_json_dict(res: dict[str, Any]) -> dict[str, Any]:
     return parsed
 
 
+def _normalize_image_issue(raw_issue: Any) -> str:
+    if not isinstance(raw_issue, str):
+        return ""
+    cl = raw_issue.strip()
+    if not cl or cl.lower() in {"无", "没有", "无明显错误", "未发现错误", "正常", "none", "n/a", "null"}:
+        return ""
+    return cl[:1000]
+
+
 def _accept_generation(parsed: dict[str, Any], subject: str, image_type: str) -> dict[str, str]:
-    if parsed.get("supported") is False:
-        reason = str(parsed.get("reason") or parsed.get("image_issue") or "").strip()[:300]
-        raise BusinessError(502, f"图片可见依据不足或存在严重错误：{reason or '无法生成深度解析'}")
-    if parsed.get("supported") is not True:
-        raise _DraftProblem("模型未返回有效的 supported=true 结构", 0, None)
+    supported_val = parsed.get("supported")
+    if isinstance(supported_val, str):
+        low = supported_val.strip().lower()
+        if low == "false":
+            supported_val = False
+        elif low == "true":
+            supported_val = True
+    if supported_val is False:
+        image_issue = _normalize_image_issue(parsed.get("image_issue"))
+        reason = str(parsed.get("reason") or image_issue or "").strip()[:500]
+        raise _UnsupportedImage(reason or "图片内容不足以生成合适的知识点", image_issue=image_issue)
+    if supported_val is not True:
+        raise _DraftProblem("模型未返回有效的 supported=true|false 结构", 0, None)
 
     def req_text(k: str, lo: int, hi: int) -> str:
         val = parsed.get(k)
@@ -168,12 +192,7 @@ def _accept_generation(parsed: dict[str, Any], subject: str, image_type: str) ->
     except ValueError as exc:
         raise _DraftProblem("模型输出字段不完整或长度不符合要求", 0, parsed) from exc
 
-    raw_issue = parsed.get("image_issue")
-    image_issue = ""
-    if isinstance(raw_issue, str):
-        cl = raw_issue.strip()
-        if cl and cl.lower() not in {"无", "没有", "无明显错误", "未发现错误", "正常", "none", "n/a", "null"}:
-            image_issue = cl[:1000]
+    image_issue = _normalize_image_issue(parsed.get("image_issue"))
 
     han = _han_count(explanation)
     draft = {"supported": True, "image_issue": image_issue, "knowledge_point": kp, "image_evidence": evidence, "explanation": explanation}
@@ -192,8 +211,8 @@ def _accept_generation(parsed: dict[str, Any], subject: str, image_type: str) ->
         raise _DraftProblem("解析正文存在重复句子或过短", han, draft)
     if ev_norm in ex_norm or ex_norm in ev_norm:
         raise _DraftProblem("图像依据与解析正文互相整段包含", han, draft)
-    if kp in {*constants.VISION_CATEGORIES, *constants.VISION_SUBJECTS, image_type, "待生成", "知识点", "图片描述"}:
-        raise _DraftProblem("主知识点表述过宽", han, draft)
+    if kp in {*constants.VISION_CATEGORIES, *constants.VISION_SUBJECTS, image_type, "待生成", "知识点", "图片描述", "不足以生成知识点", "无法生成知识点"}:
+        raise _DraftProblem("主知识点表述过宽或未给出有效知识点", han, draft)
 
     return {
         "discipline": constants.VISION_CATEGORIES.get(subject, "待分类"),
@@ -290,7 +309,7 @@ def _run_generation(
     if asset.raw_title:
         context.setdefault("raw_title", asset.raw_title[:200])
     classification = json.dumps({"学科": subject, "图像类型": image_type or "专业图像"}, ensure_ascii=False)
-    gen_suffix = '\n只返回 JSON：{"supported":true,"image_issue":"无或具体图片错误说明","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":""}'
+    gen_suffix = '\n只返回 JSON：{"supported":true|false,"image_issue":"无或具体图片错误说明","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因"}'
     base_prompt = prompts.render_prompt(
         "vision_generation",
         {"classification": classification, "context_label": json.dumps(context, ensure_ascii=False)},
@@ -329,6 +348,9 @@ def _run_generation(
                 accepted = _accept_generation(parsed, subject, image_type or "专业图像")
                 status = "succeeded"
                 return accepted
+            except _UnsupportedImage:
+                status = "succeeded"
+                raise
             except BusinessError:
                 raise
             except _DraftProblem as exc:
@@ -387,6 +409,45 @@ def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], s
         raise BusinessError(502, f"模型审核结果解析失败：{exc}") from exc
     finally:
         _record_usage(asset_id=asset.id, site_id=asset.source_site_id or "", stage="audit", model=model, usage=usage, status=status)
+
+
+def _mark_asset_insufficient(
+    asset_id: str,
+    site_id: str,
+    reason: str,
+    image_issue: str = "",
+    *,
+    source: str = "生成阶段",
+) -> dict[str, Any]:
+    with db_session() as db:
+        advisory_lock(db, f"asset:{asset_id}")
+        ann = db.get(AssetAnnotation, asset_id)
+        was_filtered = False
+        if ann:
+            was_filtered = ann.ai_stage_state in {"unrelated", "uncertain"}
+            ann.ai_stage_state = "uncertain"
+            ann.ai_reason = reason[:500]
+            ann.ai_error = ""
+            if not ann.edited_by_human and not ann.reviewed_by_human:
+                ann.discipline = "待分类"
+                ann.subfield = "待分类"
+                ann.image_type = ""
+                ann.knowledge_point = "待生成"
+                ann.description = ""
+                ann.image_issue = image_issue
+                ann.suggestion_json = None
+                ann.audit_status = "pending"
+                ann.audit_summary = ""
+                ann.audit_issues_json = []
+                ann.audit_fix_instruction = ""
+            ann.active_job_id = None
+            ann.updated_at = utcnow()
+        if site_id and not was_filtered:
+            site = db.get(Site, site_id)
+            if site:
+                site.filtered_vision_count += 1
+        db.add(AssetEvent(asset_id=asset_id, action="ai_screened", detail=f"{source}判定不足以生成知识点：{reason}"))
+    return {"asset_id": asset_id, "ai_stage_state": "uncertain", "reason": reason}
 
 
 def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate", "audit"] = "pipeline", job_id: str | None = None) -> dict[str, Any]:
@@ -507,6 +568,14 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
             if ann:
                 ann.ai_stage_state = "generation_running"
         gen = _run_generation(asset_snap, ann_snap, vis_settings, subject=subject, image_type=image_type)
+    except _UnsupportedImage as exc:
+        return _mark_asset_insufficient(
+            asset_id,
+            asset_snap.source_site_id or "",
+            exc.reason,
+            exc.image_issue,
+            source="生成阶段",
+        )
     except Exception as exc:
         msg = config.redact_secrets(str(exc.detail) if isinstance(exc, BusinessError) else str(exc))[:1000]
         with db_session() as db:
@@ -542,6 +611,14 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
             gen = fixed
             audit_res = _run_audit(asset_snap, ann_snap, gen, aud_settings)
             attempts = 2
+        except _UnsupportedImage as exc:
+            return _mark_asset_insufficient(
+                asset_id,
+                asset_snap.source_site_id or "",
+                exc.reason,
+                exc.image_issue,
+                source="审核修正阶段",
+            )
         except Exception:
             pass
 

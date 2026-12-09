@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ArrowLeft, Check, ChevronLeft, ChevronRight, Save, ShieldCheck, Sparkles, X, ZoomIn, ZoomOut } from "lucide-vue-next";
-import { AI_STATE_META, api, AUDIT_STATUS_META, REVIEW_STATUS_META, toast, type Data } from "../api";
+import { AI_STATE_META, api, AUDIT_STATUS_META, toast, type Data } from "../api";
 import StatusBadge from "../components/ui/StatusBadge.vue";
 
 const props = defineProps<{ qualityOnly?: boolean }>();
@@ -31,9 +31,6 @@ const prov = reactive({
   license: "",
   attribution: "",
   license_verified: false,
-  reviewer: "",
-  review_note: "",
-  quality_override_confirmed: false,
 });
 
 const subfieldOptions = computed(() => {
@@ -52,15 +49,12 @@ function syncForm(d: Data) {
   prov.license = d.license || "";
   prov.attribution = d.attribution || "";
   prov.license_verified = Boolean(d.license_verified);
-  prov.reviewer = d.reviewer || "";
-  prov.review_note = d.review_note || "";
-  prov.quality_override_confirmed = false;
 }
 
 async function load() {
   try {
     const qs = new URLSearchParams();
-    for (const k of ["site_id", "delivery_batch_id", "discipline", "subfield", "review_status", "ai_stage_state", "audit_status", "q", "quality"]) {
+    for (const k of ["site_id", "delivery_batch_id", "discipline", "subfield", "ai_stage_state", "audit_status", "q", "quality"]) {
       if (route.query[k]) qs.set(k, String(route.query[k]));
     }
     const [detail, adj] = await Promise.all([
@@ -92,18 +86,24 @@ async function saveText() {
   }
 }
 
-async function submitReview(status: "approved" | "rejected" | "pending") {
+async function saveMetadata(qualityOverride?: "pass" | "reject") {
   busy.value = true;
   try {
-    const updated = await api<Data>(`/assets/${encodeURIComponent(assetId.value)}/review`, {
-      method: "POST",
+    const body: Record<string, unknown> = { ...prov };
+    if (qualityOverride) body.quality = qualityOverride;
+    const updated = await api<Data>(`/assets/${encodeURIComponent(assetId.value)}/metadata`, {
+      method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...prov, review_status: status }),
+      body: JSON.stringify(body),
     });
     asset.value = updated;
-    toast.success(status === "approved" ? "已审核通过" : status === "rejected" ? "已驳回" : "已退回待审");
-    if (status !== "pending" && adjacent.value?.next_id) {
-      go(adjacent.value.next_id);
+    syncForm(updated);
+    if (qualityOverride === "pass") {
+      toast.success("已确认图像清晰可用");
+    } else if (qualityOverride === "reject") {
+      toast.info("已标记图像不可用");
+    } else {
+      toast.success("来源信息已保存");
     }
   } catch (e) {
     toast.error((e as Error).message);
@@ -145,12 +145,6 @@ function onKeydown(ev: KeyboardEvent) {
   } else if (ev.key === "ArrowRight") {
     ev.preventDefault();
     go(adjacent.value?.next_id);
-  } else if (ev.key.toLowerCase() === "a") {
-    ev.preventDefault();
-    void submitReview("approved");
-  } else if (ev.key.toLowerCase() === "r") {
-    ev.preventDefault();
-    void submitReview("rejected");
   } else if (ev.key.toLowerCase() === "s") {
     ev.preventDefault();
     void saveText();
@@ -185,13 +179,12 @@ onUnmounted(() => {
         <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium dark:border-slate-700 dark:bg-slate-900" @click="router.push({ path: listPath, query: route.query })">
           <ArrowLeft class="h-3.5 w-3.5" /> 返回列表
         </button>
-        <StatusBadge :label="REVIEW_STATUS_META[asset.review_status]?.label || asset.review_status" :tone="REVIEW_STATUS_META[asset.review_status]?.tone" />
         <StatusBadge :label="AI_STATE_META[asset.ai_stage_state]?.label || asset.ai_stage_state" :tone="AI_STATE_META[asset.ai_stage_state]?.tone" />
         <StatusBadge :label="AUDIT_STATUS_META[asset.audit_status]?.label || asset.audit_status" :tone="AUDIT_STATUS_META[asset.audit_status]?.tone" />
       </div>
 
       <div class="flex items-center gap-2 text-xs">
-        <span class="text-slate-400">快捷键: ←/→ 翻页 · A 通过 · R 驳回 · S 保存 · G AI生成</span>
+        <span class="text-slate-400">快捷键: ←/→ 翻页 · S 保存标注 · G AI生成</span>
         <button :disabled="!adjacent?.prev_id" class="rounded border border-slate-200 p-1.5 disabled:opacity-40 dark:border-slate-700" @click="go(adjacent?.prev_id)">
           <ChevronLeft class="h-4 w-4" />
         </button>
@@ -240,6 +233,14 @@ onUnmounted(() => {
                 <ShieldCheck class="h-3.5 w-3.5" /> 模型审核
               </button>
             </div>
+          </div>
+
+          <div v-if="asset.ai_reason && ['unrelated', 'uncertain'].includes(asset.ai_stage_state)" class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100">
+            <strong>{{ AI_STATE_META[asset.ai_stage_state]?.label || asset.ai_stage_state }}原因：</strong>{{ asset.ai_reason }}
+          </div>
+
+          <div v-if="asset.ai_error" class="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/50 dark:text-red-100">
+            <strong>AI 处理异常：</strong>{{ asset.ai_error }}
           </div>
 
           <div v-if="asset.audit_issues?.length" class="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-100">
@@ -292,25 +293,50 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Provenance & Final Decision -->
+        <!-- Provenance & Quality Gate -->
         <div class="rounded-xl border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-800 dark:bg-slate-900">
-          <h3 class="text-sm font-semibold">来源溯源与审核结论</h3>
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold">来源溯源与质量确认</h3>
+            <StatusBadge
+              :label="asset.quality === 'pass' ? '质检通过' : asset.quality === 'reject' ? '已淘汰' : '待质检确认'"
+              :tone="asset.quality === 'pass' ? 'emerald' : asset.quality === 'reject' ? 'red' : 'amber'"
+            />
+          </div>
           <div class="grid grid-cols-2 gap-2.5 text-xs">
             <input v-model="prov.source_name" placeholder="来源名称" class="rounded-lg border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
             <input v-model="prov.source_url" placeholder="来源图片 URL" class="rounded-lg border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
             <input v-model="prov.license" placeholder="许可协议 (可选)" class="rounded-lg border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
-            <input v-model="prov.reviewer" placeholder="审核人署名" class="rounded-lg border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
+            <input v-model="prov.attribution" placeholder="版权归属说明 (可选)" class="rounded-lg border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
           </div>
-          <label v-if="asset.quality !== 'pass'" class="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
-            <input v-model="prov.quality_override_confirmed" type="checkbox" /> 人工确认该图清晰可用（覆盖质量门禁提示）
+          <label class="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <input v-model="prov.license_verified" type="checkbox" /> 已核实许可协议可合规用于数据集
           </label>
           <div class="flex flex-wrap justify-end gap-2 pt-1">
-            <button type="button" :disabled="busy" class="rounded-lg border border-slate-200 px-3 py-1.5 text-xs dark:border-slate-700" @click="submitReview('pending')">退回待审</button>
-            <button type="button" :disabled="busy" class="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-500" @click="submitReview('rejected')">
-              <X class="h-3.5 w-3.5" /> 驳回 (R)
+            <button
+              type="button"
+              :disabled="busy"
+              class="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700"
+              @click="saveMetadata()"
+            >
+              <Save class="h-3.5 w-3.5" /> 保存来源信息
             </button>
-            <button type="button" :disabled="busy" class="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-500" @click="submitReview('approved')">
-              <Check class="h-3.5 w-3.5" /> 审核通过并下一张 (A)
+            <button
+              v-if="qualityOnly || asset.quality !== 'reject'"
+              type="button"
+              :disabled="busy"
+              class="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500"
+              @click="saveMetadata('reject')"
+            >
+              <X class="h-3.5 w-3.5" /> 标记不可用
+            </button>
+            <button
+              v-if="qualityOnly || asset.quality !== 'pass'"
+              type="button"
+              :disabled="busy"
+              class="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+              @click="saveMetadata('pass')"
+            >
+              <Check class="h-3.5 w-3.5" /> 确认清晰可用
             </button>
           </div>
         </div>

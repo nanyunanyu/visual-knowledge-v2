@@ -91,6 +91,11 @@ def edit_asset(asset_id: str, payload: assets_svc.AssetEditInput):
     return assets_svc.edit_annotation(asset_id, payload)
 
 
+@router.patch("/assets/{asset_id}/metadata")
+def update_asset_metadata(asset_id: str, payload: assets_svc.AssetMetadataInput):
+    return assets_svc.update_asset_metadata(asset_id, payload)
+
+
 @router.post("/assets/{asset_id}/review")
 def review_asset(
     asset_id: str,

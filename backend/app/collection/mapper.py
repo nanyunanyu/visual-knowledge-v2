@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import select
 
-from .. import config, prompts
+from .. import config, jobs, prompts
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Site, SiteAlias, SiteScope
 from ..errors import BusinessError
@@ -72,7 +73,7 @@ def _register_aliases_and_merge(site_id: str, probe: dict[str, Any]) -> str:
     return site_id
 
 
-def map_site(site_id: str) -> dict[str, Any]:
+def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) -> dict[str, Any]:
     with db_session() as db:
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
@@ -82,6 +83,8 @@ def map_site(site_id: str) -> dict[str, Any]:
         entry_url = (site.entry_url or site.canonical_url).strip()
         if not entry_url:
             raise BusinessError(422, "站点缺少有效入口网址")
+        site.last_error = ""
+        site.updated_at = utcnow()
         site_snapshot = {
             "id": site.id,
             "name": site.name,
@@ -94,13 +97,15 @@ def map_site(site_id: str) -> dict[str, Any]:
             "target_topic": site.target_topic,
         }
 
+    if progress_cb:
+        progress_cb("probe", "正在探测站点入口与规范 URL...", 0, 22, None)
     creds = config.site_credentials(site_id)
     probe = probe_canonical_entry(entry_url, creds)
     owner_id = _register_aliases_and_merge(site_id, probe)
     if owner_id != site_id:
         return {"merged_into": owner_id, "site_id": site_id}
 
-    toolbox = llm_agent.ProbeToolbox(entry_url=entry_url, credentials=creds)
+    toolbox = llm_agent.ProbeToolbox(entry_url=entry_url, credentials=creds, progress_cb=progress_cb, stage="mapping")
     prompt = prompts.render_prompt(
         "site_mapping",
         suffix=(
@@ -115,12 +120,17 @@ def map_site(site_id: str) -> dict[str, Any]:
         toolbox=toolbox,
         include_test_script=False,
         model_role="sub",
+        progress_cb=progress_cb,
+        stage="mapping",
     )
 
+    if progress_cb:
+        progress_cb("saving", "正在保存站点结构与采集域 Scopes...", None, None, None)
     status = manifest.get("status")
     notes = str(manifest.get("notes") or "").strip()
     with db_session() as db:
         advisory_lock(db, f"site:{site_id}")
+        jobs.verify_lease(db)
         site = db.get(Site, site_id)
         if not site:
             raise BusinessError(404, "站点不存在")

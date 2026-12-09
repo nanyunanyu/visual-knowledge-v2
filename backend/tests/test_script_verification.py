@@ -10,12 +10,18 @@ from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
 
 import pytest
 
+from fastapi.testclient import TestClient
+
+from app import jobs
 from app.collection.verifier import dry_run_verify_script, verify_and_save_script
 from app.commands.sync_collectors import sync_collectors
 from app.db import db_session
 from app.db.models import Site, SiteAdapter
+from app.errors import BusinessError
+from app.llm import client as llm_client
+from app.main import app
 from app.sites import url_utils
-from app.sites.service import SiteCreateInput, create_site
+from app.sites.service import SiteCreateInput, SitePatchInput, create_site, patch_site
 from tests.conftest import make_textured_png
 
 
@@ -197,3 +203,155 @@ def test_sync_collectors_is_idempotent(isolated_env: Path):
     assert all(item["action"] == "unchanged" for item in second["items"])
     with db_session() as db:
         assert db.query(SiteAdapter).count() >= 2
+
+
+def test_site_author_exposes_live_progress_failure_and_cancellation(
+    isolated_env: Path, mock_gallery_server: str, monkeypatch: pytest.MonkeyPatch
+):
+    client = TestClient(app)
+    monkeypatch.setenv("AGENT_API_BASE_URL", "https://api.example.invalid/v1")
+    monkeypatch.setenv("AGENT_API_KEY", "test-agent-key")
+    monkeypatch.setenv("AGENT_MAIN_MODEL", "gpt-test-main")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "gpt-test-sub")
+    site = create_site(
+        SiteCreateInput(name="Author Progress Atlas", entry_url=f"{mock_gallery_server}/api/items?page=1", estimated_total=8)
+    )
+    site_id = site["id"]
+    patch_site(site_id, SitePatchInput(collection_status="mapped"))
+
+    r_queue = client.post(f"/api/v1/sites/{site_id}/author")
+    assert r_queue.status_code == 202
+    job_id = r_queue.json()["job_id"]
+
+    # Queued state visible in both list and detail endpoints
+    r_list_queued = client.get("/api/v1/sites")
+    assert r_list_queued.status_code == 200
+    row_queued = r_list_queued.json()["items"][0]
+    assert row_queued["active_job"]["id"] == job_id
+    assert row_queued["active_job"]["kind"] == "site_author"
+    assert row_queued["active_job"]["status"] == "queued"
+
+    observed_snapshots: list[dict] = []
+    llm_calls = {"count": 0}
+
+    def fake_provider_request(url: str, api_key: str, action: str, body=None, *, timeout: int = 120):
+        llm_calls["count"] += 1
+        snap = client.get(f"/api/v1/sites/{site_id}").json()["active_job"]
+        observed_snapshots.append(snap)
+        if llm_calls["count"] == 1:
+            return {
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_test_1",
+                        "name": "test_collector_script",
+                        "arguments": json.dumps(
+                            {
+                                "script_code": GOOD_PAGINATED_SCRIPT,
+                                "entry_url": f"{mock_gallery_server}/api/items?page=1",
+                            }
+                        ),
+                    }
+                ]
+            }
+        return {
+            "output": [
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": json.dumps(
+                                {
+                                    "status": "ready",
+                                    "strategy_summary": "JSON API 分页采集",
+                                    "script_code": GOOD_PAGINATED_SCRIPT,
+                                    "media_hosts": ["127.0.0.1"],
+                                    "notes": "ok",
+                                }
+                            ),
+                        }
+                    ],
+                }
+            ]
+        }
+
+    monkeypatch.setattr(llm_client, "provider_request", fake_provider_request)
+
+    jobs.execute(job_id, heartbeat=False)
+
+    assert len(observed_snapshots) == 2
+    assert observed_snapshots[0]["status"] == "running"
+    assert observed_snapshots[0]["progress"]["stage"] == "authoring"
+    assert observed_snapshots[0]["processed"] == 1
+    assert observed_snapshots[0]["total"] == 22
+    assert "第 1/22 轮" in observed_snapshots[0]["progress"]["detail"]
+    assert observed_snapshots[1]["processed"] == 2
+    assert "试跑 1 次" in observed_snapshots[1]["progress"]["detail"]
+
+    r_done = client.get(f"/api/v1/sites/{site_id}")
+    assert r_done.status_code == 200
+    done_detail = r_done.json()
+    assert done_detail["active_job"] is None
+    assert done_detail["latest_prep_job"]["status"] == "completed"
+    assert done_detail["collection_status"] == "script_ready"
+    assert done_detail["active_adapter_id"]
+
+    # Failure path: error is recorded on latest_prep_job and site.last_error without breaking status
+    site2 = create_site(
+        SiteCreateInput(name="Author Fail Atlas", entry_url=f"{mock_gallery_server}/api/items?page=1&v=2", estimated_total=8)
+    )
+    site2_id = site2["id"]
+    patch_site(site2_id, SitePatchInput(collection_status="mapped"))
+
+    def failing_provider_request(*args, **kwargs):
+        raise BusinessError(502, "模拟模型网关超时")
+
+    monkeypatch.setattr(llm_client, "provider_request", failing_provider_request)
+    r_queue2 = client.post(f"/api/v1/sites/{site2_id}/author")
+    assert r_queue2.status_code == 202
+    job2_id = r_queue2.json()["job_id"]
+    jobs.execute(job2_id, heartbeat=False)
+
+    detail2 = client.get(f"/api/v1/sites/{site2_id}").json()
+    assert detail2["active_job"] is None
+    assert detail2["collection_status"] == "mapped"
+    assert "模拟模型网关超时" in detail2["last_error"]
+    assert detail2["latest_prep_job"]["status"] == "failed"
+    assert "模拟模型网关超时" in detail2["latest_prep_job"]["error"]
+
+    # Cancellation path: queued job can be cancelled and unblocks new queueing
+    r_queue3 = client.post(f"/api/v1/sites/{site2_id}/author")
+    assert r_queue3.status_code == 202
+    job3_id = r_queue3.json()["job_id"]
+    r_cancel = client.post(f"/api/v1/jobs/{job3_id}/cancel")
+    assert r_cancel.status_code == 200
+    assert r_cancel.json()["status"] == "cancelled"
+    detail3 = client.get(f"/api/v1/sites/{site2_id}").json()
+    assert detail3["active_job"] is None
+    assert detail3["latest_prep_job"]["status"] == "cancelled"
+
+    # Running job cancellation triggers LeaseLost cleanly on next step
+    r_queue4 = client.post(f"/api/v1/sites/{site2_id}/author")
+    job4_id = r_queue4.json()["job_id"]
+
+    def cancel_mid_run(*args, **kwargs):
+        res = client.post(f"/api/v1/jobs/{job4_id}/cancel")
+        assert res.status_code == 200
+        return {
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_cancel_1",
+                    "name": "probe_http",
+                    "arguments": json.dumps({"url": f"{mock_gallery_server}/api/items?page=1"}),
+                }
+            ]
+        }
+
+    monkeypatch.setattr(llm_client, "provider_request", cancel_mid_run)
+    jobs.execute(job4_id, heartbeat=False)
+    detail4 = client.get(f"/api/v1/sites/{site2_id}").json()
+    assert detail4["active_job"] is None
+    assert detail4["latest_prep_job"]["id"] == job4_id
+    assert detail4["latest_prep_job"]["status"] == "cancelled"

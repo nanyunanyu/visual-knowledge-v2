@@ -34,6 +34,16 @@ class AssetEditInput(BaseModel):
     description: str = Field(min_length=10, max_length=10000)
 
 
+class AssetMetadataInput(BaseModel):
+    source_url: str | None = Field(default=None, max_length=2000)
+    source_name: str | None = Field(default=None, max_length=300)
+    license: str | None = Field(default=None, max_length=500)
+    attribution: str | None = Field(default=None, max_length=1000)
+    license_verified: bool | None = None
+    quality: Literal["pass", "review", "reject"] | None = None
+    quality_note: str | None = Field(default=None, max_length=500)
+
+
 class AssetReviewInput(BaseModel):
     review_status: Literal["approved", "rejected", "pending"]
     reviewer: str = Field(default="", max_length=120)
@@ -235,6 +245,58 @@ def edit_annotation(asset_id: str, payload: AssetEditInput) -> dict[str, Any]:
     return get_asset_detail(asset_id)
 
 
+def _apply_provenance(
+    asset: Asset,
+    *,
+    source_url: str | None = None,
+    source_name: str | None = None,
+    license_val: str | None = None,
+    attribution: str | None = None,
+    license_verified: bool | None = None,
+    only_nonempty_sources: bool = False,
+) -> None:
+    if source_url is not None and (not only_nonempty_sources or source_url.strip()):
+        asset.source_url = source_url.strip()[:2000]
+    if source_name is not None and (not only_nonempty_sources or source_name.strip()):
+        asset.source_name = source_name.strip()[:300]
+    if license_val is not None:
+        asset.license = license_val.strip()[:500]
+    if attribution is not None:
+        asset.attribution = attribution.strip()[:1000]
+    if license_verified is not None:
+        asset.license_verified = license_verified
+
+
+def update_asset_metadata(asset_id: str, payload: AssetMetadataInput) -> dict[str, Any]:
+    with db_session() as db:
+        advisory_lock(db, f"asset:{asset_id}")
+        asset = db.get(Asset, asset_id)
+        ann = db.get(AssetAnnotation, asset_id)
+        if not asset or not ann:
+            raise BusinessError(404, "资产不存在")
+        _apply_provenance(
+            asset,
+            source_url=payload.source_url,
+            source_name=payload.source_name,
+            license_val=payload.license,
+            attribution=payload.attribution,
+            license_verified=payload.license_verified,
+        )
+        details: list[str] = ["更新来源元数据"]
+        if payload.quality is not None and payload.quality != asset.quality:
+            if payload.quality == "pass" and payload.quality_note is None:
+                asset.quality_note = (asset.quality_note + "；经人工确认可用").lstrip("；")
+            elif payload.quality == "reject" and payload.quality_note is None:
+                asset.quality_note = (asset.quality_note + "；人工标记不可用").lstrip("；")
+            asset.quality = payload.quality
+            details.append(f"质量状态设为 {payload.quality}")
+        if payload.quality_note is not None:
+            asset.quality_note = payload.quality_note.strip()[:500]
+        asset.updated_at = utcnow()
+        db.add(AssetEvent(asset_id=asset_id, action="metadata_updated", detail="；".join(details)))
+    return get_asset_detail(asset_id)
+
+
 def review_asset(asset_id: str, payload: AssetReviewInput, *, default_reviewer: str = "") -> dict[str, Any]:
     if payload.review_status == "approved" and not (payload.source_name.strip() or payload.source_url.strip()):
         raise BusinessError(422, "通过审核前请填写来源名称或来源 URL")
@@ -249,13 +311,15 @@ def review_asset(asset_id: str, payload: AssetReviewInput, *, default_reviewer: 
         if payload.review_status == "approved" and asset.quality != "pass" and not payload.quality_override_confirmed:
             raise BusinessError(422, "图片质量需人工确认；请勾选人工覆盖确认后再通过")
 
-        if payload.source_url.strip():
-            asset.source_url = payload.source_url.strip()[:2000]
-        if payload.source_name.strip():
-            asset.source_name = payload.source_name.strip()[:300]
-        asset.license = payload.license.strip()[:500]
-        asset.attribution = payload.attribution.strip()[:1000]
-        asset.license_verified = payload.license_verified
+        _apply_provenance(
+            asset,
+            source_url=payload.source_url,
+            source_name=payload.source_name,
+            license_val=payload.license,
+            attribution=payload.attribution,
+            license_verified=payload.license_verified,
+            only_nonempty_sources=True,
+        )
         if payload.review_status == "approved" and asset.quality != "pass" and payload.quality_override_confirmed:
             asset.quality = "pass"
             asset.quality_note = (asset.quality_note + "；经人工确认可用").lstrip("；")

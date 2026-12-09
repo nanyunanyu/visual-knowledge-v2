@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ArrowLeft, CheckCircle2, Play, RotateCcw, Save, Sparkles, Terminal } from "lucide-vue-next";
-import { api, fmtDate, SCOPE_STATUS_META, SITE_STATUS_META, toast, type Data } from "../api";
+import { AlertCircle, ArrowLeft, CheckCircle2, Loader2, Play, RotateCcw, Save, Sparkles, Terminal } from "lucide-vue-next";
+import { api, fmtDate, formatJobProgress, JOB_STATUS_META, SCOPE_STATUS_META, SITE_JOB_KIND_META, SITE_STATUS_META, toast, type Data } from "../api";
 import AppDialog from "../components/ui/AppDialog.vue";
+import DataTableContainer from "../components/ui/DataTableContainer.vue";
 import FunnelBar from "../components/ui/FunnelBar.vue";
 import StatusBadge from "../components/ui/StatusBadge.vue";
+import { useClientPagination } from "../composables/usePagination";
 
 const route = useRoute();
 const router = useRouter();
@@ -33,6 +35,70 @@ const credsCookies = ref("");
 const credsHeadersJson = ref("{}");
 
 let pollTimer: number | undefined;
+let disposed = false;
+let lastWatchedJob: { id: string; kind: string } | null = null;
+
+const AUTHOR_STAGES = [
+  { key: "queue", label: "排队等待" },
+  { key: "authoring", label: "AI 探索与编写" },
+  { key: "verify_run1", label: "试采第 1 轮" },
+  { key: "verify_samples", label: "样本下载质检" },
+  { key: "verify_cursor", label: "Cursor 断点校验" },
+  { key: "saving", label: "保存并激活" },
+];
+
+const MAP_STAGES = [
+  { key: "queue", label: "排队等待" },
+  { key: "probe", label: "探测规范入口" },
+  { key: "mapping", label: "Agent 分析结构" },
+  { key: "saving", label: "保存采集域" },
+];
+
+const activeJob = computed<Data | null>(() => site.value?.active_job || null);
+
+const scopesPagination = useClientPagination<Data>(
+  computed(() => (site.value?.scopes || []) as Data[]),
+  20,
+);
+const prepJobsPagination = useClientPagination<Data>(
+  computed(() => (site.value?.prep_jobs || []) as Data[]),
+  10,
+);
+const runsPagination = useClientPagination<Data>(
+  computed(() => (site.value?.runs || []) as Data[]),
+  20,
+);
+
+const prepFailure = computed<Data | null>(() => {
+  if (activeJob.value || !site.value) return null;
+  const latestPrep = site.value.latest_prep_job as Data | null | undefined;
+  if (!latestPrep || latestPrep.status !== "failed") return null;
+  const adapters = (site.value.adapters || []) as Data[];
+  const activeAdapter = adapters.find((a) => a.id === site.value?.active_adapter_id) || adapters[0];
+  if (activeAdapter && latestPrep.updated_at < activeAdapter.created_at) return null;
+  return latestPrep;
+});
+
+const jobStageDisplay = computed(() => {
+  const job = activeJob.value;
+  if (!job) return null;
+  const stage = String(job.progress?.stage || "");
+  if (job.kind === "site_map" || (job.kind === "site_collect" && (stage === "probe" || stage === "mapping"))) {
+    const idx = job.status === "queued" ? 0 : stage === "probe" ? 1 : stage === "mapping" ? 2 : stage === "saving" ? 3 : 1;
+    return { steps: MAP_STAGES, currentIndex: idx };
+  }
+  if (job.kind === "site_author" || (job.kind === "site_collect" && stage)) {
+    let idx = 1;
+    if (job.status === "queued") idx = 0;
+    else if (stage === "prepare" || stage === "authoring") idx = 1;
+    else if (stage === "validate_ast" || stage === "verify_run1") idx = 2;
+    else if (stage === "verify_samples") idx = 3;
+    else if (stage === "verify_cursor") idx = 4;
+    else if (stage === "saving") idx = 5;
+    return { steps: AUTHOR_STAGES, currentIndex: idx };
+  }
+  return null;
+});
 
 const selectedAdapter = computed(() => {
   const list = (site.value?.adapters || []) as Data[];
@@ -56,6 +122,20 @@ async function load(background = false) {
     if (!selectedAdapterId.value || prevId !== res.active_adapter_id) {
       const active = (res.adapters || []).find((a: Data) => a.id === res.active_adapter_id) || res.adapters?.[0] || null;
       syncEditor(active);
+    }
+    if (res.active_job) {
+      lastWatchedJob = { id: res.active_job.id, kind: res.active_job.kind };
+    } else if (lastWatchedJob) {
+      const prev = lastWatchedJob;
+      lastWatchedJob = null;
+      const donePrep = (res.prep_jobs || []).find((j: Data) => j.id === prev.id);
+      if (donePrep) {
+        if (donePrep.status === "completed") {
+          toast.success(prev.kind === "site_map" ? "AI 站点结构盘点完成" : "AI 脚本编写与四重验证完成");
+        } else if (donePrep.status === "failed") {
+          toast.error(`${SITE_JOB_KIND_META[prev.kind]?.label || "任务"}失败：${donePrep.error || "请查看详情"}`);
+        }
+      }
     }
   } catch (e) {
     if (!background) toast.error((e as Error).message);
@@ -213,12 +293,33 @@ async function cancelRun(runId: string) {
   }
 }
 
-onMounted(() => {
-  void load();
-  pollTimer = window.setInterval(() => void load(true), 4000);
+async function cancelActiveJob(jobId: string) {
+  try {
+    await api(`/jobs/${jobId}/cancel`, { method: "POST" });
+    toast.info("已发送任务取消请求");
+    await load(true);
+  } catch (e) {
+    toast.error((e as Error).message);
+  }
+}
+
+function scheduleNextPoll() {
+  if (disposed) return;
+  const delay = activeJob.value ? 2000 : 4500;
+  pollTimer = window.setTimeout(async () => {
+    await load(true);
+    scheduleNextPoll();
+  }, delay);
+}
+
+onMounted(async () => {
+  disposed = false;
+  await load();
+  scheduleNextPoll();
 });
 onUnmounted(() => {
-  if (pollTimer !== undefined) window.clearInterval(pollTimer);
+  disposed = true;
+  if (pollTimer !== undefined) window.clearTimeout(pollTimer);
 });
 </script>
 
@@ -249,13 +350,31 @@ onUnmounted(() => {
         <button type="button" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900" @click="credsModal = true">
           {{ site.credentials_configured ? "已配凭据" : "配置凭据" }}
         </button>
-        <button type="button" :disabled="busy" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900" @click="trigger('map')">
-          AI 结构盘点
+        <button
+          type="button"
+          :disabled="busy || Boolean(activeJob)"
+          class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+          @click="trigger('map')"
+        >
+          <Loader2 v-if="activeJob?.kind === 'site_map'" class="h-3.5 w-3.5 animate-spin" />
+          {{ activeJob?.kind === "site_map" ? "结构盘点中..." : "AI 结构盘点" }}
         </button>
-        <button type="button" :disabled="busy" class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300" @click="trigger('author')">
-          <Sparkles class="h-3.5 w-3.5" /> AI 编脚本并严验证
+        <button
+          type="button"
+          :disabled="busy || Boolean(activeJob)"
+          class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
+          @click="trigger('author')"
+        >
+          <Loader2 v-if="activeJob?.kind === 'site_author'" class="h-3.5 w-3.5 animate-spin" />
+          <Sparkles v-else class="h-3.5 w-3.5" />
+          {{ activeJob?.kind === "site_author" ? "编写与验证中..." : "AI 编脚本并严验证" }}
         </button>
-        <button type="button" :disabled="busy" class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-700 dark:bg-sky-500" @click="runLimitModal = true">
+        <button
+          type="button"
+          :disabled="busy || Boolean(activeJob)"
+          class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-sky-500"
+          @click="runLimitModal = true"
+        >
           <Play class="h-3.5 w-3.5" /> {{ site.collection_status === 'partial' ? '从断点续采' : '启动采集' }}
         </button>
         <button
@@ -265,6 +384,81 @@ onUnmounted(() => {
         >
           查看本站点资产 →
         </button>
+      </div>
+    </div>
+
+    <!-- Live Job Progress / Recent Prep Error -->
+    <div
+      v-if="activeJob"
+      class="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 text-xs dark:border-indigo-800/80 dark:bg-indigo-950/40"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <Loader2 class="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400" />
+          <span class="text-sm font-semibold text-indigo-950 dark:text-indigo-100">
+            {{ SITE_JOB_KIND_META[activeJob.kind]?.label || activeJob.kind }}
+          </span>
+          <StatusBadge
+            :label="JOB_STATUS_META[activeJob.status]?.label || activeJob.status"
+            :tone="JOB_STATUS_META[activeJob.status]?.tone"
+          />
+          <span v-if="activeJob.status === 'running' && activeJob.total > 0" class="rounded bg-white/80 px-2 py-0.5 font-mono text-[11px] text-indigo-700 tabular-nums dark:bg-slate-900/70 dark:text-indigo-300">
+            进度 {{ activeJob.processed }} / {{ activeJob.total }}
+          </span>
+        </div>
+        <div class="flex items-center gap-3">
+          <span class="text-[11px] text-slate-500 dark:text-slate-400">更新于 {{ fmtDate(activeJob.updated_at) }}</span>
+          <button
+            type="button"
+            class="rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-300"
+            @click="cancelActiveJob(activeJob.id)"
+          >
+            停止任务
+          </button>
+        </div>
+      </div>
+
+      <div class="text-xs font-medium text-slate-700 dark:text-slate-200">
+        {{ formatJobProgress(activeJob) }}
+      </div>
+
+      <div v-if="activeJob.status === 'running' && activeJob.total > 0" class="h-1.5 w-full overflow-hidden rounded-full bg-indigo-100 dark:bg-indigo-950">
+        <div
+          class="h-full rounded-full bg-indigo-600 transition-all duration-300 dark:bg-sky-400"
+          :style="{ width: `${Math.min(100, Math.round((activeJob.processed / activeJob.total) * 100))}%` }"
+        />
+      </div>
+
+      <div v-if="jobStageDisplay" class="flex flex-wrap items-center gap-1.5 pt-0.5">
+        <span
+          v-for="(step, idx) in jobStageDisplay.steps"
+          :key="step.key"
+          :class="[
+            'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition',
+            idx < jobStageDisplay.currentIndex
+              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+              : idx === jobStageDisplay.currentIndex
+                ? 'bg-indigo-600 text-white shadow-xs dark:bg-sky-500 dark:text-slate-950'
+                : 'bg-white/70 text-slate-400 dark:bg-slate-900/50 dark:text-slate-500',
+          ]"
+        >
+          <span>{{ idx + 1 }}.</span>
+          <span>{{ step.label }}</span>
+        </span>
+      </div>
+    </div>
+
+    <div
+      v-else-if="prepFailure || site.last_error"
+      class="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50/80 px-4 py-3 text-xs text-rose-800 dark:border-rose-900/80 dark:bg-rose-950/40 dark:text-rose-200"
+    >
+      <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+      <div class="space-y-0.5">
+        <div v-if="prepFailure" class="font-semibold">
+          最近一次「{{ SITE_JOB_KIND_META[prepFailure.kind]?.label || prepFailure.kind }}」失败（{{ fmtDate(prepFailure.updated_at) }}）
+        </div>
+        <div v-else class="font-semibold">最近异常</div>
+        <div class="break-all text-rose-700 dark:text-rose-300">{{ prepFailure?.error || site.last_error }}</div>
       </div>
     </div>
 
@@ -307,7 +501,7 @@ onUnmounted(() => {
         v-for="tab in [
           { key: 'scopes', label: `采集域 Scopes (${site.scopes?.length || 0})` },
           { key: 'script', label: `脚本实验室 (${site.adapters?.length || 0} 版本)` },
-          { key: 'runs', label: `运行日志 (${site.runs?.length || 0})` },
+          { key: 'runs', label: `运行日志 (${(site.runs?.length || 0) + (site.prep_jobs?.length || 0)})` },
         ]"
         :key="tab.key"
         type="button"
@@ -331,9 +525,17 @@ onUnmounted(() => {
           ＋ 添加 Scope
         </button>
       </div>
-      <div class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <DataTableContainer
+        :total="scopesPagination.total.value"
+        :page="scopesPagination.page.value"
+        :page-size="scopesPagination.pageSize.value"
+        :page-size-options="[10, 20, 50]"
+        item-label="个采集域"
+        @update:page="scopesPagination.setPage"
+        @update:page-size="scopesPagination.setPageSize"
+      >
         <table class="w-full text-left text-xs">
-          <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950/60">
+          <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
             <tr>
               <th class="px-3 py-2.5">Scope 标识 / 名称</th>
               <th class="px-3 py-2.5">入口 URL</th>
@@ -344,7 +546,10 @@ onUnmounted(() => {
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-            <tr v-for="sc in site.scopes" :key="sc.id">
+            <tr v-if="!scopesPagination.pagedItems.value.length">
+              <td colspan="6" class="px-3 py-8 text-center text-slate-400">暂无采集域 Scope</td>
+            </tr>
+            <tr v-for="sc in scopesPagination.pagedItems.value" :key="sc.id">
               <td class="px-3 py-2.5">
                 <div class="font-semibold">{{ sc.label }}</div>
                 <div class="font-mono text-[11px] text-slate-400">{{ sc.scope_key }}</div>
@@ -377,7 +582,7 @@ onUnmounted(() => {
             </tr>
           </tbody>
         </table>
-      </div>
+      </DataTableContainer>
     </section>
 
     <!-- Tab 2: Script Lab -->
@@ -405,11 +610,14 @@ onUnmounted(() => {
             <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 dark:border-slate-700" @click="saveDraftOnly">
               <Save class="h-3.5 w-3.5" /> 存为草稿
             </button>
-            <button type="button" :disabled="dryRunning" class="rounded-lg border border-sky-300 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-800 hover:bg-sky-100 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200" @click="dryRun(false)">
-              仅沙盒试跑验证
+            <button type="button" :disabled="dryRunning || Boolean(activeJob)" class="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200" @click="dryRun(false)">
+              <Loader2 v-if="dryRunning" class="h-3.5 w-3.5 animate-spin" />
+              {{ dryRunning ? "试跑验证中..." : "仅沙盒试跑验证" }}
             </button>
-            <button type="button" :disabled="dryRunning" class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-700 dark:bg-sky-500" @click="dryRun(true)">
-              <CheckCircle2 class="h-3.5 w-3.5" /> 试跑验证并激活
+            <button type="button" :disabled="dryRunning || Boolean(activeJob)" class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-sky-500" @click="dryRun(true)">
+              <Loader2 v-if="dryRunning" class="h-3.5 w-3.5 animate-spin" />
+              <CheckCircle2 v-else class="h-3.5 w-3.5" />
+              {{ dryRunning ? "验证中..." : "试跑验证并激活" }}
             </button>
           </div>
         </div>
@@ -424,7 +632,19 @@ onUnmounted(() => {
 
       <div class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <h3 class="text-sm font-semibold">四重严格验证报告</h3>
-        <div v-if="!dryRunReport" class="py-8 text-center text-xs text-slate-400">点击「沙盒试跑验证」生成多页与断点报告</div>
+        <div
+          v-if="activeJob?.kind === 'site_author'"
+          class="flex items-start gap-2 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200"
+        >
+          <Loader2 class="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+          <div class="space-y-1">
+            <div class="font-semibold">{{ JOB_STATUS_META[activeJob.status]?.label || activeJob.status }}</div>
+            <div>{{ formatJobProgress(activeJob) }}</div>
+          </div>
+        </div>
+        <div v-if="!dryRunReport" class="py-8 text-center text-xs text-slate-400">
+          {{ activeJob?.kind === "site_author" ? "正在生成新脚本，验证完成后将自动展示报告" : "点击「沙盒试跑验证」生成多页与断点报告" }}
+        </div>
         <div v-else class="space-y-3 text-xs">
           <div class="flex items-center justify-between">
             <span class="text-slate-500">验证结果</span>
@@ -463,38 +683,113 @@ onUnmounted(() => {
     </section>
 
     <!-- Tab 3: Runs -->
-    <section v-if="activeTab === 'runs'" class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-      <table class="w-full text-left text-xs">
-        <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950/60">
-          <tr>
-            <th class="px-3 py-2.5">触发方式 / 时间</th>
-            <th class="px-3 py-2.5">状态</th>
-            <th class="px-3 py-2.5">扫页 / 发现 / 入库 / 去重</th>
-            <th class="px-3 py-2.5">摘要</th>
-            <th class="px-3 py-2.5 text-right">操作</th>
-          </tr>
-        </thead>
-        <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
-          <tr v-for="r in site.runs" :key="r.id">
-            <td class="px-3 py-2.5">
-              <div class="font-medium">{{ r.trigger_kind }}</div>
-              <div class="text-slate-400">{{ fmtDate(r.created_at) }}</div>
-            </td>
-            <td class="px-3 py-2.5">
-              <StatusBadge :label="SITE_STATUS_META[r.status]?.label || r.status" :tone="SITE_STATUS_META[r.status]?.tone" />
-            </td>
-            <td class="px-3 py-2.5 tabular-nums">
-              {{ r.pages_scanned }} 页 · {{ r.items_discovered }} 发现 · <strong class="text-emerald-600">{{ r.items_ingested }}</strong> 入库 · {{ r.items_deduped }} 重
-            </td>
-            <td class="max-w-md px-3 py-2.5 text-slate-500">{{ r.error || r.summary || '—' }}</td>
-            <td class="px-3 py-2.5 text-right">
-              <button v-if="r.status === 'queued' || r.status === 'running'" type="button" class="rounded border border-rose-300 px-2 py-1 text-rose-600" @click="cancelRun(r.id)">
-                取消
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+    <section v-if="activeTab === 'runs'" class="space-y-4">
+      <DataTableContainer
+        v-if="site.prep_jobs?.length"
+        :total="prepJobsPagination.total.value"
+        :page="prepJobsPagination.page.value"
+        :page-size="prepJobsPagination.pageSize.value"
+        :page-size-options="[10, 20, 50]"
+        item-label="条预处理"
+        max-height-class="max-h-72"
+        @update:page="prepJobsPagination.setPage"
+        @update:page-size="prepJobsPagination.setPageSize"
+      >
+        <template #toolbar>
+          <div class="text-xs font-semibold text-slate-600 dark:text-slate-300">
+            AI 结构盘点与脚本编写任务
+          </div>
+        </template>
+        <table class="w-full text-left text-xs">
+          <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
+            <tr>
+              <th class="px-3 py-2">任务类型 / 创建时间</th>
+              <th class="px-3 py-2">状态</th>
+              <th class="px-3 py-2">阶段与详情</th>
+              <th class="px-3 py-2">最后更新</th>
+              <th class="px-3 py-2 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            <tr v-for="j in prepJobsPagination.pagedItems.value" :key="j.id">
+              <td class="px-3 py-2.5">
+                <div class="font-medium">{{ SITE_JOB_KIND_META[j.kind]?.label || j.kind }}</div>
+                <div class="text-slate-400">{{ fmtDate(j.created_at) }}</div>
+              </td>
+              <td class="px-3 py-2.5">
+                <StatusBadge :label="JOB_STATUS_META[j.status]?.label || j.status" :tone="JOB_STATUS_META[j.status]?.tone" />
+              </td>
+              <td class="max-w-md px-3 py-2.5 text-slate-600 dark:text-slate-300">
+                <span v-if="j.status === 'queued' || j.status === 'running'">{{ formatJobProgress(j) }}</span>
+                <span v-else-if="j.status === 'failed'" class="text-rose-600 dark:text-rose-400">{{ j.error || "执行失败" }}</span>
+                <span v-else-if="j.status === 'completed'" class="text-emerald-600 dark:text-emerald-400">已完成</span>
+                <span v-else class="text-slate-400">{{ JOB_STATUS_META[j.status]?.label || j.status }}</span>
+              </td>
+              <td class="px-3 py-2.5 text-slate-400 tabular-nums">{{ fmtDate(j.updated_at) }}</td>
+              <td class="px-3 py-2.5 text-right">
+                <button
+                  v-if="j.status === 'queued' || j.status === 'running'"
+                  type="button"
+                  class="rounded border border-rose-300 px-2 py-1 text-rose-600"
+                  @click="cancelActiveJob(j.id)"
+                >
+                  取消
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </DataTableContainer>
+
+      <DataTableContainer
+        :total="runsPagination.total.value"
+        :page="runsPagination.page.value"
+        :page-size="runsPagination.pageSize.value"
+        :page-size-options="[10, 20, 50]"
+        item-label="条采集记录"
+        @update:page="runsPagination.setPage"
+        @update:page-size="runsPagination.setPageSize"
+      >
+        <template #toolbar>
+          <div class="text-xs font-semibold text-slate-600 dark:text-slate-300">
+            站点采集运行记录
+          </div>
+        </template>
+        <table class="w-full text-left text-xs">
+          <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
+            <tr>
+              <th class="px-3 py-2.5">触发方式 / 时间</th>
+              <th class="px-3 py-2.5">状态</th>
+              <th class="px-3 py-2.5">扫页 / 发现 / 入库 / 去重</th>
+              <th class="px-3 py-2.5">摘要</th>
+              <th class="px-3 py-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            <tr v-if="!runsPagination.pagedItems.value.length">
+              <td colspan="5" class="px-3 py-8 text-center text-slate-400">暂无采集运行记录</td>
+            </tr>
+            <tr v-for="r in runsPagination.pagedItems.value" :key="r.id">
+              <td class="px-3 py-2.5">
+                <div class="font-medium">{{ r.trigger_kind }}</div>
+                <div class="text-slate-400">{{ fmtDate(r.created_at) }}</div>
+              </td>
+              <td class="px-3 py-2.5">
+                <StatusBadge :label="SITE_STATUS_META[r.status]?.label || JOB_STATUS_META[r.status]?.label || r.status" :tone="SITE_STATUS_META[r.status]?.tone || JOB_STATUS_META[r.status]?.tone" />
+              </td>
+              <td class="px-3 py-2.5 tabular-nums">
+                {{ r.pages_scanned }} 页 · {{ r.items_discovered }} 发现 · <strong class="text-emerald-600">{{ r.items_ingested }}</strong> 入库 · {{ r.items_deduped }} 重
+              </td>
+              <td class="max-w-md px-3 py-2.5 text-slate-500">{{ r.error || r.summary || '—' }}</td>
+              <td class="px-3 py-2.5 text-right">
+                <button v-if="r.status === 'queued' || r.status === 'running'" type="button" class="rounded border border-rose-300 px-2 py-1 text-rose-600" @click="cancelRun(r.id)">
+                  取消
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </DataTableContainer>
     </section>
 
     <!-- Modals -->

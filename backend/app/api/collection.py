@@ -137,3 +137,8 @@ def get_job(job_id: str):
     if not j:
         raise BusinessError(404, "任务不存在")
     return j
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    return runner.cancel_site_job(job_id)

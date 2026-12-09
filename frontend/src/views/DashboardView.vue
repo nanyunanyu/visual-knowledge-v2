@@ -67,8 +67,8 @@ onMounted(() => void load());
         <div class="text-xs font-medium text-slate-500">累计入库资产</div>
         <div class="mt-2 flex items-baseline gap-2 tabular-nums">
           <span class="text-2xl font-bold">{{ dash.assets }}</span>
-          <span class="text-xs text-emerald-600 dark:text-emerald-400">审核通过 {{ dash.review_statuses?.approved || 0 }}</span>
-          <span class="text-xs text-slate-400">待复核 {{ dash.review_statuses?.pending || 0 }}</span>
+          <span class="text-xs text-emerald-600 dark:text-emerald-400">AI 审过 {{ dash.audit_statuses?.passed || 0 }}</span>
+          <span class="text-xs text-sky-600 dark:text-sky-400">可导出 {{ dash.exportable_assets || 0 }}</span>
         </div>
       </div>
 
@@ -99,7 +99,7 @@ onMounted(() => void load());
       <section class="rounded-xl border border-slate-200 bg-white p-5 lg:col-span-2 dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-4 flex items-center justify-between">
           <h2 class="text-sm font-semibold">六大类 30 学科覆盖矩阵（★ 为重点学科）</h2>
-          <span class="text-xs text-slate-400">数字为：已通过 / 总入库</span>
+          <span class="text-xs text-slate-400">数字为：AI 审过 / 总入库</span>
         </div>
         <div class="grid gap-4 md:grid-cols-2">
           <div v-for="(items, cat) in groupedMatrix" :key="cat" class="rounded-lg border border-slate-100 p-3 dark:border-slate-800">
@@ -117,7 +117,7 @@ onMounted(() => void load());
                   <span>{{ sub.subject }}</span>
                 </span>
                 <span class="tabular-nums text-slate-500">
-                  <strong class="text-slate-900 dark:text-slate-100">{{ sub.approved }}</strong> / {{ sub.total }}
+                  <strong class="text-slate-900 dark:text-slate-100">{{ sub.audit_passed ?? 0 }}</strong> / {{ sub.total }}
                 </span>
               </button>
             </div>

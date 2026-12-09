@@ -29,7 +29,7 @@ export const AI_STATE_META: Record<string, { label: string; tone: string }> = {
   recognition_running: { label: "初筛中", tone: "amber" },
   recognition_failed: { label: "初筛失败", tone: "red" },
   unrelated: { label: "与学科无关", tone: "slate" },
-  uncertain: { label: "依据不足", tone: "orange" },
+  uncertain: { label: "不足以生成知识点", tone: "orange" },
   generation_pending: { label: "待生成解析", tone: "sky" },
   generation_running: { label: "生成中", tone: "amber" },
   generation_failed: { label: "生成失败", tone: "red" },
@@ -41,12 +41,6 @@ export const AI_STATE_META: Record<string, { label: string; tone: string }> = {
   not_applicable: { label: "手动/导入数据", tone: "slate" },
 };
 
-export const REVIEW_STATUS_META: Record<string, { label: string; tone: string }> = {
-  pending: { label: "待人工复核", tone: "amber" },
-  approved: { label: "已通过", tone: "emerald" },
-  rejected: { label: "已驳回", tone: "red" },
-};
-
 export const AUDIT_STATUS_META: Record<string, { label: string; tone: string }> = {
   pending: { label: "未审核", tone: "slate" },
   running: { label: "审核中", tone: "amber" },
@@ -54,6 +48,30 @@ export const AUDIT_STATUS_META: Record<string, { label: string; tone: string }> 
   blocked: { label: "存在阻断项", tone: "rose" },
   failed: { label: "审核失败", tone: "red" },
 };
+
+export const SITE_JOB_KIND_META: Record<string, { label: string; tone: string }> = {
+  site_map: { label: "AI 结构盘点", tone: "indigo" },
+  site_author: { label: "AI 编写脚本", tone: "sky" },
+  site_collect: { label: "站点采集", tone: "amber" },
+};
+
+export const JOB_STATUS_META: Record<string, { label: string; tone: string }> = {
+  queued: { label: "排队中", tone: "slate" },
+  running: { label: "运行中", tone: "amber" },
+  completed: { label: "已完成", tone: "emerald" },
+  failed: { label: "失败", tone: "red" },
+  cancelled: { label: "已取消", tone: "slate" },
+};
+
+export function formatJobProgress(job?: Data | null): string {
+  if (!job) return "";
+  if (job.status === "queued") return "已进入队列，等待采集 Worker 接单...";
+  const detail = String(job.progress?.detail || "").trim();
+  if (detail) return detail;
+  if (job.kind === "site_map") return "正在分析站点结构与分页...";
+  if (job.kind === "site_author") return "正在生成并验证采集脚本...";
+  return "任务运行中...";
+}
 
 export async function api<T = Data>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api/v1${path}`, init);

@@ -48,11 +48,19 @@ def test_api_routes_smoke(isolated_env: Path):
     body = r_ov.json()
     assert body["site_statuses"]["discovered"] == 1
     assert "discipline_matrix" in body
+    assert "audit_statuses" in body
+    assert "exportable_assets" in body
 
     r_proj = client.post("/api/v1/projects", json={"name": "Smoke Project"})
     assert r_proj.status_code == 201
     r_batch = client.post("/api/v1/deliveries", json={"name": "Smoke Batch", "project_id": r_proj.json()["id"], "asset_ids": []})
     assert r_batch.status_code == 201
+
+    r_deliv = client.get("/api/v1/deliveries?limit=10&offset=0")
+    assert r_deliv.status_code == 200
+    assert r_deliv.json()["total"] == 1
+    assert len(r_deliv.json()["items"]) == 1
+    assert "audit_passed" in r_deliv.json()["items"][0]
 
     r_settings = client.get("/api/v1/settings")
     assert r_settings.status_code == 200

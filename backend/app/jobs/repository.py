@@ -180,6 +180,38 @@ def progress(processed: int) -> None:
             db.execute(update(Job).where(*_owned(*claimed)).values(processed=processed, updated_at=func.now()))
 
 
+def report_progress(
+    *,
+    processed: int | None = None,
+    total: int | None = None,
+    stage: str = "",
+    detail: str = "",
+    meta: dict[str, Any] | None = None,
+    check_lease: bool = False,
+) -> None:
+    claimed = current_attempt.get()
+    if not claimed:
+        return
+    values: dict[str, Any] = {"updated_at": func.now()}
+    if processed is not None:
+        values["processed"] = max(0, int(processed))
+    if total is not None:
+        values["total"] = max(0, int(total))
+    if stage or detail or meta:
+        progress_doc: dict[str, Any] = {}
+        if stage:
+            progress_doc["stage"] = stage
+        if detail:
+            progress_doc["detail"] = detail[:500]
+        if meta:
+            progress_doc["meta"] = meta
+        values["result"] = {"progress": progress_doc}
+    with db_session() as db:
+        res = db.execute(update(Job).where(*_owned(*claimed)).values(**values))
+        if check_lease and res.rowcount == 0:
+            raise LeaseLost()
+
+
 def finish(job: dict[str, Any], *, status: str, result: dict[str, Any] | None = None, error: str = "", error_code: int | None = None) -> None:
     with db_session() as db:
         updated = db.execute(

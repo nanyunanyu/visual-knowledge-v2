@@ -2,8 +2,9 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { CheckSquare, RefreshCw, Sparkles } from "lucide-vue-next";
-import { AI_STATE_META, api, AUDIT_STATUS_META, REVIEW_STATUS_META, toast, type Data } from "../api";
+import { AI_STATE_META, api, AUDIT_STATUS_META, toast, type Data } from "../api";
 import AppDialog from "../components/ui/AppDialog.vue";
+import DataTableContainer from "../components/ui/DataTableContainer.vue";
 import StatusBadge from "../components/ui/StatusBadge.vue";
 
 const props = defineProps<{ qualityOnly?: boolean }>();
@@ -14,12 +15,11 @@ const siteId = ref(String(route.query.site_id || ""));
 const deliveryBatchId = ref(String(route.query.delivery_batch_id || ""));
 const discipline = ref(String(route.query.discipline || ""));
 const subfield = ref(String(route.query.subfield || ""));
-const reviewStatus = ref(String(route.query.review_status || ""));
 const aiState = ref(String(route.query.ai_stage_state || ""));
 const auditStatus = ref(String(route.query.audit_status || ""));
 const q = ref(String(route.query.q || ""));
 const page = ref(1);
-const pageSize = 48;
+const pageSize = ref(48);
 
 const data = ref<Data>({ items: [], total: 0 });
 const sites = ref<Data[]>([]);
@@ -69,7 +69,6 @@ function filterQueryObj() {
   if (deliveryBatchId.value) out.delivery_batch_id = deliveryBatchId.value;
   if (discipline.value) out.discipline = discipline.value;
   if (subfield.value) out.subfield = subfield.value;
-  if (reviewStatus.value) out.review_status = reviewStatus.value;
   if (!props.qualityOnly && aiState.value) out.ai_stage_state = aiState.value;
   if (!props.qualityOnly && auditStatus.value) out.audit_status = auditStatus.value;
   if (q.value.trim()) out.q = q.value.trim();
@@ -82,8 +81,8 @@ async function load(background = false) {
   try {
     const params = new URLSearchParams({
       ...filterQueryObj(),
-      limit: String(pageSize),
-      offset: String((page.value - 1) * pageSize),
+      limit: String(pageSize.value),
+      offset: String((page.value - 1) * pageSize.value),
     });
     const [res, jobsRes] = await Promise.all([api<Data>(`/assets?${params}`), api<{ items: Data[] }>("/assets/ai/jobs")]);
     data.value = res;
@@ -159,11 +158,21 @@ async function assignToBatch() {
   }
 }
 
-watch([siteId, deliveryBatchId, discipline, subfield, reviewStatus, aiState, auditStatus, q], () => {
+function onPageChange(nextPage: number) {
+  page.value = nextPage;
+  void load();
+}
+
+function onPageSizeChange(nextSize: number) {
+  pageSize.value = nextSize;
+  page.value = 1;
+  void load();
+}
+
+watch([siteId, deliveryBatchId, discipline, subfield, aiState, auditStatus, q], () => {
   page.value = 1;
   void load();
 });
-watch(page, () => void load());
 
 onMounted(async () => {
   await loadMeta();
@@ -183,7 +192,7 @@ onUnmounted(() => {
       <div>
         <h1 class="text-xl font-bold tracking-tight">{{ qualityOnly ? "质量门禁" : "图文加工与审核" }}</h1>
         <p class="mt-0.5 text-sm text-slate-500">
-          {{ qualityOnly ? "确认分辨率偏低或边缘细节偏弱的图片是否可保留使用" : "对已入库原图批量执行 AI 初筛/生成/审核，并逐条人工复核" }}
+          {{ qualityOnly ? "确认分辨率偏低或边缘细节偏弱的图片是否可保留使用" : "对已入库原图批量执行 AI 初筛/生成/审核，并校订图文标注与来源" }}
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
@@ -218,7 +227,7 @@ onUnmounted(() => {
       <div>
         <strong>批量 AI 任务运行中（{{ runningAiJob.mode }}）</strong>：
         进度 <span class="tabular-nums">{{ runningAiJob.processed }} / {{ runningAiJob.total }}</span>
-        · 通过 {{ runningAiJob.succeeded }} · 无关 {{ runningAiJob.unrelated }} · 阻断 {{ runningAiJob.audit_blocked }} · 失败 {{ runningAiJob.failed }}
+        · 通过 {{ runningAiJob.succeeded }} · 无关 {{ runningAiJob.unrelated }} · 不足 {{ runningAiJob.uncertain }} · 阻断 {{ runningAiJob.audit_blocked }} · 失败 {{ runningAiJob.failed }}
       </div>
       <button type="button" class="rounded border border-rose-300 bg-white px-2.5 py-1 text-rose-600 dark:bg-slate-900" @click="cancelAiJob(runningAiJob.id)">
         停止任务
@@ -244,10 +253,6 @@ onUnmounted(() => {
         <option value="">全部学科</option>
         <option v-for="sub in allSubfields" :key="sub" :value="sub">{{ sub }}</option>
       </select>
-      <select v-model="reviewStatus" class="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950">
-        <option value="">全部人工审核</option>
-        <option v-for="(m, k) in REVIEW_STATUS_META" :key="k" :value="k">{{ m.label }}</option>
-      </select>
       <select v-if="!qualityOnly" v-model="aiState" class="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950">
         <option value="">全部 AI 状态</option>
         <option value="failed">AI 失败可重试</option>
@@ -263,22 +268,29 @@ onUnmounted(() => {
     </div>
 
     <!-- Assets Table -->
-    <div class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+    <DataTableContainer
+      :total="data.total || 0"
+      :page="page"
+      :page-size="pageSize"
+      :page-size-options="[24, 48, 96, 120]"
+      item-label="张资产"
+      @update:page="onPageChange"
+      @update:page-size="onPageSizeChange"
+    >
       <table class="w-full text-left text-xs">
-        <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950/60">
+        <thead class="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-950">
           <tr>
             <th class="w-10 px-3 py-2.5 text-center"><input type="checkbox" :checked="allChecked" @change="toggleAll(($event.target as HTMLInputElement).checked)" /></th>
             <th class="w-20 px-3 py-2.5">缩略图</th>
             <th class="px-3 py-2.5">主知识点与学科</th>
             <th class="px-3 py-2.5">AI 加工阶段</th>
             <th class="px-3 py-2.5">模型审核</th>
-            <th class="px-3 py-2.5">人工复核</th>
             <th class="px-3 py-2.5">来源站点</th>
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
           <tr v-if="!data.items?.length">
-            <td colspan="7" class="px-4 py-12 text-center text-sm text-slate-400">暂无匹配资产</td>
+            <td colspan="6" class="px-4 py-12 text-center text-sm text-slate-400">暂无匹配资产</td>
           </tr>
           <tr
             v-for="row in data.items || []"
@@ -295,6 +307,7 @@ onUnmounted(() => {
             <td class="max-w-md px-3 py-2">
               <div class="truncate text-sm font-medium text-slate-900 dark:text-slate-100">{{ row.knowledge_point }}</div>
               <div class="mt-0.5 text-slate-500">{{ row.discipline }} · {{ row.subfield }} · {{ row.image_type || '未分类图型' }}</div>
+              <div v-if="row.ai_reason && ['unrelated', 'uncertain'].includes(row.ai_stage_state)" class="mt-0.5 truncate text-amber-600 dark:text-amber-400">判定原因：{{ row.ai_reason }}</div>
               <div v-if="row.image_issue" class="mt-0.5 truncate text-rose-600">图错提示：{{ row.image_issue }}</div>
             </td>
             <td class="px-3 py-2">
@@ -303,22 +316,11 @@ onUnmounted(() => {
             <td class="px-3 py-2">
               <StatusBadge :label="AUDIT_STATUS_META[row.audit_status]?.label || row.audit_status" :tone="AUDIT_STATUS_META[row.audit_status]?.tone" />
             </td>
-            <td class="px-3 py-2">
-              <StatusBadge :label="REVIEW_STATUS_META[row.review_status]?.label || row.review_status" :tone="REVIEW_STATUS_META[row.review_status]?.tone" />
-            </td>
             <td class="max-w-44 truncate px-3 py-2 text-slate-500">{{ row.source_name || '—' }}</td>
           </tr>
         </tbody>
       </table>
-
-      <div v-if="data.total > pageSize" class="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-xs text-slate-500 dark:border-slate-800">
-        <span>共 {{ data.total }} 条记录 · 第 {{ page }} 页</span>
-        <div class="flex gap-2">
-          <button :disabled="page <= 1" class="rounded border border-slate-200 px-2.5 py-1 disabled:opacity-40 dark:border-slate-700" @click="page--">上一页</button>
-          <button :disabled="page * pageSize >= data.total" class="rounded border border-slate-200 px-2.5 py-1 disabled:opacity-40 dark:border-slate-700" @click="page++">下一页</button>
-        </div>
-      </div>
-    </div>
+    </DataTableContainer>
 
     <AppDialog v-model:open="assignOpen" title="装入交付批次">
       <div class="space-y-3 text-sm">

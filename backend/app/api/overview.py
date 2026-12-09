@@ -43,8 +43,19 @@ def dashboard() -> dict[str, Any]:
         review_statuses = dict(
             db.execute(select(AssetAnnotation.review_status, func.count()).group_by(AssetAnnotation.review_status)).all()
         )
+        audit_statuses = dict(
+            db.execute(select(AssetAnnotation.audit_status, func.count()).group_by(AssetAnnotation.audit_status)).all()
+        )
         ai_statuses = dict(
             db.execute(select(AssetAnnotation.ai_stage_state, func.count()).group_by(AssetAnnotation.ai_stage_state)).all()
+        )
+        exportable_assets = (
+            db.scalar(
+                select(func.count(Asset.id))
+                .join(AssetAnnotation, AssetAnnotation.asset_id == Asset.id)
+                .where(Asset.quality == "pass", AssetAnnotation.audit_status == "passed")
+            )
+            or 0
         )
         quality_review = db.scalar(select(func.count(Asset.id)).where(Asset.quality == "review")) or 0
 
@@ -63,6 +74,14 @@ def dashboard() -> dict[str, Any]:
                 .group_by(AssetAnnotation.subfield)
             ).all()
         )
+        audit_passed_counts = dict(
+            db.execute(
+                select(AssetAnnotation.subfield, func.count())
+                .join(Asset, Asset.id == AssetAnnotation.asset_id)
+                .where(AssetAnnotation.audit_status == "passed", Asset.quality == "pass")
+                .group_by(AssetAnnotation.subfield)
+            ).all()
+        )
         matrix = []
         for cat, subjects in constants.VISION_SUBJECTS.items():
             for sub in subjects:
@@ -73,6 +92,7 @@ def dashboard() -> dict[str, Any]:
                         "priority": sub in constants.PRIORITY_SUBJECTS,
                         "total": subfield_counts.get(sub, 0),
                         "approved": approved_counts.get(sub, 0),
+                        "audit_passed": audit_passed_counts.get(sub, 0),
                     }
                 )
 
@@ -89,6 +109,8 @@ def dashboard() -> dict[str, Any]:
         "sites": total_sites,
         "site_statuses": site_statuses,
         "review_statuses": review_statuses,
+        "audit_statuses": audit_statuses,
+        "exportable_assets": exportable_assets,
         "ai_statuses": ai_statuses,
         "quality_review": quality_review,
         "discipline_matrix": matrix,

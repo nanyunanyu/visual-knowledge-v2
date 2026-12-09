@@ -1,7 +1,7 @@
 """Projects, delivery batches, dataset ZIP import, and streaming export routes."""
 from __future__ import annotations
 
-from fastapi import APIRouter, File, UploadFile
+from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import StreamingResponse
 
 from ..assets import export as export_svc
@@ -21,8 +21,13 @@ def create_project(payload: batches_svc.ProjectInput):
 
 
 @router.get("/deliveries")
-def list_deliveries(archived: bool = False, project_id: str = ""):
-    return {"items": batches_svc.list_delivery_batches(archived=archived, project_id=project_id)}
+def list_deliveries(
+    archived: bool = False,
+    project_id: str = "",
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    return batches_svc.list_delivery_batches(archived=archived, project_id=project_id, limit=limit, offset=offset)
 
 
 @router.post("/deliveries", status_code=201)

@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import select
 
 from .. import config, prompts
-from ..db import db_session
+from ..db import db_session, utcnow
 from ..db.models import Site, SiteAdapter, SiteScope
 from ..errors import BusinessError
 from ..llm import agent as llm_agent
@@ -30,11 +31,20 @@ CONTRACT_GUIDE = """
 """.strip()
 
 
-def author_site_script(site_id: str, *, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+def author_site_script(
+    site_id: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    progress_cb: Callable[..., None] | None = None,
+) -> dict[str, Any]:
+    if progress_cb:
+        progress_cb("prepare", "正在准备站点盘点上下文与凭据...", 0, 22, None)
     with db_session() as db:
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
             raise BusinessError(404, "站点不存在")
+        site.last_error = ""
+        site.updated_at = utcnow()
         scopes = db.scalars(select(SiteScope).where(SiteScope.site_id == site_id).order_by(SiteScope.created_at)).all()
         if manifest is None and site.active_adapter_id:
             prev = db.get(SiteAdapter, site.active_adapter_id)
@@ -52,7 +62,7 @@ def author_site_script(site_id: str, *, manifest: dict[str, Any] | None = None) 
         }
 
     creds = config.site_credentials(site_id)
-    toolbox = llm_agent.ProbeToolbox(entry_url=entry_url, credentials=creds)
+    toolbox = llm_agent.ProbeToolbox(entry_url=entry_url, credentials=creds, progress_cb=progress_cb, stage="authoring")
     prompt = prompts.render_prompt(
         "script_author",
         suffix=(
@@ -69,6 +79,8 @@ def author_site_script(site_id: str, *, manifest: dict[str, Any] | None = None) 
         toolbox=toolbox,
         include_test_script=True,
         model_role="sub",
+        progress_cb=progress_cb,
+        stage="authoring",
     )
 
     status = answer.get("status")
@@ -80,6 +92,8 @@ def author_site_script(site_id: str, *, manifest: dict[str, Any] | None = None) 
 
     code = str(answer.get("script_code") or "").strip()
     summary = str(answer.get("strategy_summary") or "").strip() or "子 Agent 编写的采集脚本"
+    if progress_cb:
+        progress_cb("validate_ast", "正在校验脚本语法与安全契约...", None, None, None)
     sandbox_client.validate_script(code)
 
     verification = verifier.verify_and_save_script(
@@ -90,5 +104,6 @@ def author_site_script(site_id: str, *, manifest: dict[str, Any] | None = None) 
         manifest=manifest or {"media_hosts": answer.get("media_hosts") or []},
         fallback_script=toolbox.last_passing_script,
         activate_on_pass=True,
+        progress_cb=progress_cb,
     )
     return verification

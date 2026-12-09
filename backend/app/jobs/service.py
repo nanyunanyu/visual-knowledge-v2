@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from threading import Event, Thread
 from time import monotonic, sleep
 from typing import Any, Callable
@@ -10,13 +11,17 @@ from sqlalchemy import delete, func, select, update
 
 from .. import config
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob, Job, JobOutbox, Site
+from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob, Job, JobOutbox, Site, SiteScope
 from ..errors import BusinessError
 from . import repository
 
 logger = logging.getLogger(__name__)
 _handlers: dict[str, Callable[[dict[str, Any]], tuple[str, str, dict[str, Any] | None]]] = {}
 _handlers_ready = False
+
+COLLECT_FAILURE_BACKOFF_MINUTES = (5, 15, 60, 240)
+COLLECT_CIRCUIT_BREAKER_THRESHOLD = 5
+COLLECT_CIRCUIT_BREAKER_COOLDOWN_HOURS = 24
 
 
 def register(kind: str, handler: Callable[[dict[str, Any]], tuple[str, str, dict[str, Any] | None]]) -> None:
@@ -104,9 +109,14 @@ def _reconcile(job: dict[str, Any], message: str, *, expired: bool = False, erro
             return
 
         resumable = bool(expired and not row.external_call and kind in {"site_collect", "discovery_run"})
+        now = utcnow()
         if resumable:
             if job.get("run_id"):
                 db.execute(update(CollectionRun).where(CollectionRun.id == job["run_id"], CollectionRun.status == "running").values(status="queued"))
+            if job.get("site_id") and kind == "site_collect":
+                for sc in db.scalars(select(SiteScope).where(SiteScope.site_id == job["site_id"], SiteScope.status == "collecting")).all():
+                    sc.status = "partial" if sc.cursor else "pending"
+                    sc.updated_at = now
             if job.get("discovery_id"):
                 db.execute(update(DiscoveryJob).where(DiscoveryJob.id == job["discovery_id"], DiscoveryJob.state == "running").values(state="queued"))
             db.execute(update(JobOutbox).where(JobOutbox.job_id == job_id).values(publish_after=clock))
@@ -121,24 +131,70 @@ def _reconcile(job: dict[str, Any], message: str, *, expired: bool = False, erro
                     db.execute(
                         update(AiBatchJob)
                         .where(AiBatchJob.id == job["payload"]["ai_batch_id"], AiBatchJob.status == "running")
-                        .values(status="failed", error=message, updated_at=utcnow())
+                        .values(status="failed", error=message, updated_at=now)
                     )
+            run: CollectionRun | None = None
             if job.get("run_id"):
                 run = db.get(CollectionRun, job["run_id"])
                 if run and run.status in {"queued", "running"}:
                     run.status = "failed"
                     run.error = message
-                    run.finished_at = utcnow()
+                    run.finished_at = now
+                    db.flush()
             if job.get("site_id") and kind in {"site_map", "site_author", "site_collect"}:
                 site = db.get(Site, job["site_id"])
-                if site and site.collection_status == "collecting":
-                    site.collection_status = "partial" if any([site.ingested_count, site.discovered_count]) else "blocked"
+                if kind == "site_collect":
+                    for sc in db.scalars(select(SiteScope).where(SiteScope.site_id == job["site_id"], SiteScope.status == "collecting")).all():
+                        sc.status = "partial" if sc.cursor else "failed"
+                        sc.last_error = message[:1000]
+                        sc.updated_at = now
+                if site and kind == "site_collect":
+                    recent_runs = db.execute(
+                        select(CollectionRun.status, CollectionRun.adapter_id)
+                        .where(CollectionRun.site_id == site.id)
+                        .order_by(CollectionRun.created_at.desc(), CollectionRun.id.desc())
+                        .limit(COLLECT_CIRCUIT_BREAKER_THRESHOLD)
+                    ).all()
+                    current_adapter_id = run.adapter_id if run else site.active_adapter_id
+                    consecutive_failures = 0
+                    for st, ad_id in recent_runs:
+                        if st == "failed" and (not current_adapter_id or ad_id == current_adapter_id):
+                            consecutive_failures += 1
+                        else:
+                            break
+                    consecutive_failures = max(1, consecutive_failures)
+
                     site.last_error = message
+                    site.last_run_at = now
+                    site.updated_at = now
+                    if consecutive_failures >= COLLECT_CIRCUIT_BREAKER_THRESHOLD:
+                        site.collection_status = "blocked"
+                        site.exhaustion_reason = f"连续失败 {consecutive_failures} 次已自动熔断暂停：{message[:180]}"
+                        site.next_run_at = now + timedelta(hours=COLLECT_CIRCUIT_BREAKER_COOLDOWN_HOURS)
+                    else:
+                        backoff_minutes = COLLECT_FAILURE_BACKOFF_MINUTES[
+                            min(consecutive_failures - 1, len(COLLECT_FAILURE_BACKOFF_MINUTES) - 1)
+                        ]
+                        has_data = any([site.ingested_count, site.discovered_count])
+                        if site.collection_status == "collecting" or not has_data:
+                            site.collection_status = "partial" if has_data else "blocked"
+                        site.next_run_at = now + timedelta(minutes=backoff_minutes)
+                        if site.collection_status == "partial":
+                            site.exhaustion_reason = (
+                                f"采集异常（连续失败 {consecutive_failures} 次，{backoff_minutes} 分钟后重试）：{message[:180]}"
+                            )
+                        else:
+                            site.exhaustion_reason = f"采集失败受阻：{message[:180]}"
+                elif site:
+                    if site.collection_status == "collecting":
+                        site.collection_status = "partial" if any([site.ingested_count, site.discovered_count]) else "blocked"
+                    site.last_error = message
+                    site.updated_at = now
             if job.get("discovery_id"):
                 db.execute(
                     update(DiscoveryJob)
                     .where(DiscoveryJob.id == job["discovery_id"], DiscoveryJob.state.in_(["queued", "running"]))
-                    .values(state="failed", error=message, updated_at=utcnow())
+                    .values(state="failed", error=message, updated_at=now)
                 )
             db.execute(delete(JobOutbox).where(JobOutbox.job_id == job_id))
 

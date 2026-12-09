@@ -2,15 +2,25 @@
 from __future__ import annotations
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import constants, jobs
+from . import config, constants, jobs
 from .api import assets, batches, collection, overview, settings, sites
 from .errors import BusinessError
 
 
 def create_app() -> FastAPI:
     application = FastAPI(title="Visual Knowledge V2", version=constants.APP_VERSION)
+    cors_origins = config.cors_allow_origins()
+    if cors_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     @application.exception_handler(BusinessError)
     async def handle_business_error(_request: Request, exc: BusinessError):

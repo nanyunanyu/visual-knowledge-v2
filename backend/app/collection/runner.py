@@ -143,10 +143,41 @@ def cancel_run(run_id: str) -> dict[str, Any]:
         if job:
             jobs.cancel(db, job.id, running=False)
         site = db.get(Site, run.site_id)
-        if site and site.collection_status == "collecting":
-            site.collection_status = "partial"
-            site.exhaustion_reason = "run_cancelled"
+        if site:
+            if site.collection_status == "collecting":
+                site.collection_status = "partial"
+                site.exhaustion_reason = "run_cancelled"
+            if site.schedule_enabled:
+                cooldown = utcnow() + timedelta(minutes=30)
+                if site.next_run_at is None or site.next_run_at < cooldown:
+                    site.next_run_at = cooldown
+            site.updated_at = utcnow()
+        collecting_scopes = db.scalars(
+            select(SiteScope).where(SiteScope.site_id == run.site_id, SiteScope.status == "collecting")
+        ).all()
+        for sc in collecting_scopes:
+            sc.status = "partial" if sc.cursor else "pending"
+            sc.updated_at = utcnow()
         return {"ok": True, "status": "cancelled"}
+
+
+def cancel_site_job(job_id: str) -> dict[str, Any]:
+    with db_session() as db:
+        job = db.get(jobs.repository.Job, job_id)
+        if not job:
+            raise BusinessError(404, "任务不存在")
+        if job.status not in {"queued", "running"}:
+            return {"ok": True, "status": job.status}
+        if job.kind == "site_collect" and job.run_id:
+            run_id = job.run_id
+        else:
+            if job.kind not in {"site_map", "site_author"}:
+                raise BusinessError(409, "该任务类型不支持在此取消")
+            ok = jobs.cancel(db, job_id, running=True)
+            if ok:
+                db.execute(delete(jobs.repository.JobOutbox).where(jobs.repository.JobOutbox.job_id == job_id))
+            return {"ok": True, "status": "cancelled" if ok else job.status}
+    return cancel_run(run_id)
 
 
 def enqueue_due_scheduled_site() -> str | None:
@@ -252,6 +283,55 @@ def _prefetch_media(
     return prefetched, denied_burst
 
 
+def _persist_scope_checkpoint(
+    *,
+    site_id: str,
+    scope_id: str,
+    run_id: str,
+    status: str,
+    cursor: str,
+    last_error: str,
+    retry_pages: set[str],
+    delta_pages: int = 0,
+    delta_discovered: int = 0,
+    delta_filtered_quality: int = 0,
+    delta_failed_items: int = 0,
+    new_clean_pages: set[str] | None = None,
+) -> None:
+    now = utcnow()
+    with db_session() as db:
+        advisory_lock(db, f"site:{site_id}")
+        sc = db.get(SiteScope, scope_id)
+        if sc:
+            sc.discovered_items += delta_discovered
+            sc.pages_scanned += delta_pages
+            sc.last_run_at = now
+            sc.retry_pages_json = sorted(retry_pages)[:500]
+            sc.status = status
+            sc.cursor = cursor
+            sc.last_error = last_error[:1000] if last_error else ""
+            sc.updated_at = now
+        if new_clean_pages:
+            db.execute(
+                pg_insert(SiteScopePage)
+                .values([{"scope_id": scope_id, "url": u} for u in new_clean_pages])
+                .on_conflict_do_nothing()
+            )
+        if delta_discovered or delta_filtered_quality or delta_failed_items:
+            s = db.get(Site, site_id)
+            if s:
+                s.discovered_count += delta_discovered
+                s.filtered_quality_count += delta_filtered_quality
+                s.retryable_failed_count += delta_failed_items
+        if delta_pages or delta_discovered or delta_filtered_quality or delta_failed_items:
+            r = db.get(CollectionRun, run_id)
+            if r:
+                r.pages_scanned += delta_pages
+                r.items_discovered += delta_discovered
+                r.items_filtered_quality += delta_filtered_quality
+                r.items_failed += delta_failed_items
+
+
 def _run_scope_collection(
     *,
     run_id: str,
@@ -285,253 +365,354 @@ def _run_scope_collection(
     filtered_quality = 0
     failed_items = 0
     retry_pages: set[str] = set(scope.get("retry_pages") or [])
-    new_clean_pages: set[str] = set()
     scope_exhausted = False
     hit_target = False
     hit_gate = ""
     consecutive_all_denied = 0
 
-    while pages_scanned < remaining_pages and (remaining_target_images == 0 or ingested < remaining_target_images):
-        _check_run_active(run_id)
-        slice_limit = 1 if (remaining_target_images > 0 and (remaining_target_images - ingested) <= 20) else min(SLICE_MAX_PAGES, remaining_pages - pages_scanned)
-        run_res = sandbox_client.run_script(
-            script_code,
-            entry_url=scope["entry_url"],
-            scope_key=scope["scope_key"],
-            cursor=slice_cursor,
-            max_pages=slice_limit,
-            max_items=0,
-            mode="collect",
-            max_image_bytes=image_limit,
-            headers=creds_headers,
-            cookies=creds_cookies,
-            completed_urls=list(completed_pages),
-            timeout_seconds=360,
-            verify_trial_samples=False,
-        )
+    entered_loop = False
+    final_persisted = False
+    slice_pages = 0
+    slice_discovered = 0
+    slice_filtered_quality = 0
+    slice_failed_items = 0
+    slice_new_clean_pages: set[str] = set()
 
-        events = run_res.get("events") or []
-        gates = run_res.get("gates") or []
-        errors = run_res.get("errors") or []
-        items = [ev for ev in events if ev.get("event") == "item"]
-        pages = [ev for ev in events if ev.get("event") == "page"]
-        done = run_res.get("done") or {}
+    def _reset_slice_deltas() -> None:
+        nonlocal slice_pages, slice_discovered, slice_filtered_quality, slice_failed_items, slice_new_clean_pages
+        slice_pages = 0
+        slice_discovered = 0
+        slice_filtered_quality = 0
+        slice_failed_items = 0
+        slice_new_clean_pages = set()
 
-        if gates:
-            gate = gates[0]
-            hit_gate = f"{gate.get('reason') or 'gate'}: {gate.get('message') or '访问受阻'}"
-            break
-
-        if not items and (not run_res.get("ok") or errors):
-            err_msg = errors[0].get("message") if errors else (run_res.get("stderr") or "")[:300]
-            raise ValueError(f"脚本执行异常：{err_msg or '未产出条目'}")
-
-        prefetch_cap = min(PREFETCH_MAX_ITEMS, remaining_target_images - ingested) if remaining_target_images > 0 else PREFETCH_MAX_ITEMS
-        prefetched, _ = _prefetch_media(
-            run_id,
-            site_id,
-            items,
-            max_bytes=image_limit,
-            creds_headers=creds_headers,
-            creds_cookies=creds_cookies,
-            max_items=prefetch_cap,
-        )
-
-        slice_denied = 0
-        slice_non_denied = 0
-        has_unprocessed_slice_items = False
-        for idx, item in enumerate(items):
+    try:
+        while pages_scanned < remaining_pages and (remaining_target_images == 0 or ingested < remaining_target_images):
             _check_run_active(run_id)
-            if remaining_target_images > 0 and ingested >= remaining_target_images:
-                hit_target = True
-                has_unprocessed_slice_items = True
-                break
-
-            raw_url = str(item.get("image_url") or item.get("source_url") or "").strip()
-            item_page = str(item.get("page_url") or scope["entry_url"]).strip()
-            discovered += 1
-
-            keys: set[str] = set()
-            if raw_url:
-                try:
-                    keys.add(url_utils.url_key(raw_url))
-                except ValueError:
-                    keys.add(f"raw:{raw_url[:300]}")
-            stable = str(item.get("stable_id") or "").strip()[:300]
-            if stable:
-                keys.add(f"id:script:{stable}")
-
-            if keys:
+            if not entered_loop:
+                entered_loop = True
                 with db_session() as db:
-                    seen = db.scalar(select(SiteSeenItem.item_key).where(SiteSeenItem.site_id == site_id, SiteSeenItem.item_key.in_(keys)).limit(1))
-                if seen:
-                    slice_non_denied += 1
-                    continue
+                    advisory_lock(db, f"site:{site_id}")
+                    sc = db.get(SiteScope, scope_id)
+                    if sc:
+                        sc.status = "collecting"
+                        sc.last_error = ""
+                        sc.updated_at = utcnow()
 
-            try:
-                if item.get("artifact_b64"):
-                    blob = base64.b64decode(item["artifact_b64"])
-                    mime = "image/png" if blob.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
-                    resolved = raw_url or item_page
-                elif raw_url in prefetched:
-                    tag, payload = prefetched[raw_url]
-                    if tag == "err":
-                        raise payload
-                    blob, mime, resolved = payload
-                elif raw_url:
-                    item_headers = item.get("request_headers") if isinstance(item.get("request_headers"), dict) else {}
-                    blob, mime, resolved = sandbox_client.fetch_media(
-                        raw_url,
-                        headers={**creds_headers, **item_headers},
-                        cookies=creds_cookies,
-                        max_bytes=image_limit,
-                    )
-                else:
-                    raise ValueError("缺少图片 URL")
-
-                if resolved:
-                    try:
-                        keys.add(url_utils.url_key(resolved))
-                    except ValueError:
-                        keys.add(f"raw:{resolved[:300]}")
-
-                if mime not in {"image/jpeg", "image/png"}:
-                    filtered_quality += 1
-                    slice_non_denied += 1
-                    ingest.record_observation(site_id=site_id, run_id=run_id, image_url=resolved, outcome="unsuitable", detail=f"非JPEG/PNG: {mime}", seen_keys=keys)
-                    continue
-
-                chk = img_quality.inspect_image(blob, minimum_resolution=dims)
-                if chk.quality in {"reject", "below_resolution"}:
-                    filtered_quality += 1
-                    slice_non_denied += 1
-                    outcome_tag = "below_resolution" if chk.quality == "below_resolution" else "unsuitable"
-                    ingest.record_observation(site_id=site_id, run_id=run_id, sha256=chk.sha256, image_url=resolved, outcome=outcome_tag, detail=chk.note, seen_keys=keys)
-                    continue
-
-                target_ctx = {"subject": site["target_subject"], "topic": site["target_topic"]}
-                outcome, _asset_id = ingest.ingest_item_bytes(
-                    site_id=site_id,
-                    scope_id=scope_id,
-                    run_id=run_id,
-                    adapter_version=adapter["version"],
-                    item=item,
-                    resolved_url=resolved,
-                    blob=blob,
-                    check=chk,
-                    site_name=site["name"],
-                    site_license=site["license"],
-                    target_context=target_ctx,
-                    auto_process_ai=site["auto_process_ai"],
-                    seen_keys=keys,
-                )
-                slice_non_denied += 1
-                if outcome == "collected":
-                    ingested += 1
-                    if remaining_target_images > 0 and ingested >= remaining_target_images:
-                        hit_target = True
-                        has_unprocessed_slice_items = idx < (len(items) - 1)
-                        break
-                elif outcome in {"duplicate", "pixel_duplicate"}:
-                    deduped += 1
-            except Exception as exc:
-                if _is_denied_error(exc):
-                    slice_denied += 1
-                    failed_items += 1
-                    if item_page:
-                        retry_pages.add(item_page)
-                elif _is_transient_error(exc):
-                    failed_items += 1
-                    if item_page:
-                        retry_pages.add(item_page)
-                else:
-                    failed_items += 1
-                    ingest.record_observation(site_id=site_id, run_id=run_id, image_url=raw_url, outcome="unsuitable", detail=str(exc), seen_keys=keys)
-
-        slice_page_urls = [str(p.get("url") or "").strip() for p in pages if p.get("url")]
-        if not has_unprocessed_slice_items:
-            for u in slice_page_urls:
-                if u not in retry_pages:
-                    completed_pages.add(u)
-                    new_clean_pages.add(u)
-        pages_scanned += max(len(slice_page_urls), 1 if (items or pages) else 0)
-
-        if slice_non_denied > 0:
-            consecutive_all_denied = 0
-        elif slice_denied >= DENIED_BURST_LIMIT:
-            consecutive_all_denied += 1
-            if consecutive_all_denied >= 2:
-                hit_gate = "连续遇到 403/401 限流拦截，保留断点暂停"
-                break
-
-        if hit_target:
-            # IMPORTANT: Never wipe slice_cursor when stopping early due to target_images!
-            # Only advance to next_cursor when every item in this slice has been processed.
-            if not has_unprocessed_slice_items:
-                if isinstance(done, dict) and done.get("exhausted") is True and not retry_pages:
-                    scope_exhausted = True
-                    slice_cursor = ""
-                    hit_target = False
-                elif isinstance(done, dict) and done.get("next_cursor"):
-                    slice_cursor = str(done.get("next_cursor"))
-            break
-
-        if isinstance(done, dict) and done.get("exhausted") is True:
-            scope_exhausted = not bool(retry_pages)
-            if scope_exhausted:
-                slice_cursor = ""
-            break
-
-        next_c = str(done.get("next_cursor") or "") if isinstance(done, dict) else ""
-        if not next_c or next_c == slice_cursor:
-            if pages and len(pages) >= slice_limit and pages[-1].get("cursor"):
-                next_c = str(pages[-1]["cursor"])
-            else:
-                scope_exhausted = not bool(retry_pages)
-                if scope_exhausted:
-                    slice_cursor = ""
-                break
-        slice_cursor = next_c
-
-    # Persist scope progress and updated cursor WITHOUT discarding cursor on target_images or page limits
-    with db_session() as db:
-        advisory_lock(db, f"site:{site_id}")
-        sc = db.get(SiteScope, scope_id)
-        if sc:
-            sc.discovered_items += discovered
-            sc.pages_scanned += pages_scanned
-            sc.last_run_at = utcnow()
-            sc.retry_pages_json = sorted(retry_pages)[:500]
-            if hit_gate:
-                sc.status = "partial" if (slice_cursor or ingested > 0) else "failed"
-                sc.cursor = slice_cursor
-                sc.last_error = hit_gate
-            elif scope_exhausted:
-                sc.status = "exhausted"
-                sc.cursor = ""
-                sc.last_error = ""
-            else:
-                sc.status = "partial"
-                sc.cursor = slice_cursor
-                sc.last_error = ""
-            sc.updated_at = utcnow()
-        if new_clean_pages:
-            db.execute(
-                pg_insert(SiteScopePage)
-                .values([{"scope_id": scope_id, "url": u} for u in new_clean_pages])
-                .on_conflict_do_nothing()
+            _reset_slice_deltas()
+            slice_limit = 1 if (remaining_target_images > 0 and (remaining_target_images - ingested) <= 20) else min(SLICE_MAX_PAGES, remaining_pages - pages_scanned)
+            run_res = sandbox_client.run_script(
+                script_code,
+                entry_url=scope["entry_url"],
+                scope_key=scope["scope_key"],
+                cursor=slice_cursor,
+                max_pages=slice_limit,
+                max_items=0,
+                mode="collect",
+                max_image_bytes=image_limit,
+                headers=creds_headers,
+                cookies=creds_cookies,
+                completed_urls=list(completed_pages),
+                timeout_seconds=360,
+                verify_trial_samples=False,
             )
-        s = db.get(Site, site_id)
-        if s:
-            s.discovered_count += discovered
-            s.filtered_quality_count += filtered_quality
-            s.retryable_failed_count += failed_items
-        r = db.get(CollectionRun, run_id)
-        if r:
-            r.pages_scanned += pages_scanned
-            r.items_discovered += discovered
-            r.items_filtered_quality += filtered_quality
-            r.items_failed += failed_items
+
+            events = run_res.get("events") or []
+            gates = run_res.get("gates") or []
+            errors = run_res.get("errors") or []
+            items = [ev for ev in events if ev.get("event") == "item"]
+            pages = [ev for ev in events if ev.get("event") == "page"]
+            done = run_res.get("done") or {}
+
+            if gates:
+                gate = gates[0]
+                hit_gate = f"{gate.get('reason') or 'gate'}: {gate.get('message') or '访问受阻'}"
+                break
+
+            if not items and (not run_res.get("ok") or errors):
+                err_msg = errors[0].get("message") if errors else (run_res.get("stderr") or "")[:300]
+                raise ValueError(f"脚本执行异常：{err_msg or '未产出条目'}")
+
+            prefetch_cap = min(PREFETCH_MAX_ITEMS, remaining_target_images - ingested) if remaining_target_images > 0 else PREFETCH_MAX_ITEMS
+            prefetched, _ = _prefetch_media(
+                run_id,
+                site_id,
+                items,
+                max_bytes=image_limit,
+                creds_headers=creds_headers,
+                creds_cookies=creds_cookies,
+                max_items=prefetch_cap,
+            )
+
+            slice_denied = 0
+            slice_non_denied = 0
+            has_unprocessed_slice_items = False
+            for idx, item in enumerate(items):
+                _check_run_active(run_id)
+                if remaining_target_images > 0 and ingested >= remaining_target_images:
+                    hit_target = True
+                    has_unprocessed_slice_items = True
+                    break
+
+                raw_url = str(item.get("image_url") or item.get("source_url") or "").strip()
+                item_page = str(item.get("page_url") or scope["entry_url"]).strip()
+                discovered += 1
+                slice_discovered += 1
+
+                keys: set[str] = set()
+                if raw_url:
+                    try:
+                        keys.add(url_utils.url_key(raw_url))
+                    except ValueError:
+                        keys.add(f"raw:{raw_url[:300]}")
+                stable = str(item.get("stable_id") or "").strip()[:300]
+                if stable:
+                    keys.add(f"id:script:{stable}")
+
+                if keys:
+                    with db_session() as db:
+                        seen = db.scalar(select(SiteSeenItem.item_key).where(SiteSeenItem.site_id == site_id, SiteSeenItem.item_key.in_(keys)).limit(1))
+                    if seen:
+                        slice_non_denied += 1
+                        continue
+
+                try:
+                    if item.get("artifact_b64"):
+                        blob = base64.b64decode(item["artifact_b64"])
+                        mime = "image/png" if blob.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
+                        resolved = raw_url or item_page
+                    elif raw_url in prefetched:
+                        tag, payload = prefetched[raw_url]
+                        if tag == "err":
+                            raise payload
+                        blob, mime, resolved = payload
+                    elif raw_url:
+                        item_headers = item.get("request_headers") if isinstance(item.get("request_headers"), dict) else {}
+                        blob, mime, resolved = sandbox_client.fetch_media(
+                            raw_url,
+                            headers={**creds_headers, **item_headers},
+                            cookies=creds_cookies,
+                            max_bytes=image_limit,
+                        )
+                    else:
+                        raise ValueError("缺少图片 URL")
+
+                    if resolved:
+                        try:
+                            keys.add(url_utils.url_key(resolved))
+                        except ValueError:
+                            keys.add(f"raw:{resolved[:300]}")
+
+                    if mime not in {"image/jpeg", "image/png"}:
+                        filtered_quality += 1
+                        slice_filtered_quality += 1
+                        slice_non_denied += 1
+                        ingest.record_observation(site_id=site_id, run_id=run_id, image_url=resolved, outcome="unsuitable", detail=f"非JPEG/PNG: {mime}", seen_keys=keys)
+                        continue
+
+                    chk = img_quality.inspect_image(blob, minimum_resolution=dims)
+                    if chk.quality in {"reject", "below_resolution"}:
+                        filtered_quality += 1
+                        slice_filtered_quality += 1
+                        slice_non_denied += 1
+                        outcome_tag = "below_resolution" if chk.quality == "below_resolution" else "unsuitable"
+                        ingest.record_observation(site_id=site_id, run_id=run_id, sha256=chk.sha256, image_url=resolved, outcome=outcome_tag, detail=chk.note, seen_keys=keys)
+                        continue
+
+                    target_ctx = {"subject": site["target_subject"], "topic": site["target_topic"]}
+                    outcome, _asset_id = ingest.ingest_item_bytes(
+                        site_id=site_id,
+                        scope_id=scope_id,
+                        run_id=run_id,
+                        adapter_version=adapter["version"],
+                        item=item,
+                        resolved_url=resolved,
+                        blob=blob,
+                        check=chk,
+                        site_name=site["name"],
+                        site_license=site["license"],
+                        target_context=target_ctx,
+                        auto_process_ai=site["auto_process_ai"],
+                        seen_keys=keys,
+                    )
+                    slice_non_denied += 1
+                    if outcome == "collected":
+                        ingested += 1
+                        if remaining_target_images > 0 and ingested >= remaining_target_images:
+                            hit_target = True
+                            has_unprocessed_slice_items = idx < (len(items) - 1)
+                            break
+                    elif outcome in {"duplicate", "pixel_duplicate"}:
+                        deduped += 1
+                except Exception as exc:
+                    if _is_denied_error(exc):
+                        slice_denied += 1
+                        failed_items += 1
+                        slice_failed_items += 1
+                        if item_page:
+                            retry_pages.add(item_page)
+                    elif _is_transient_error(exc):
+                        failed_items += 1
+                        slice_failed_items += 1
+                        if item_page:
+                            retry_pages.add(item_page)
+                    else:
+                        failed_items += 1
+                        slice_failed_items += 1
+                        ingest.record_observation(site_id=site_id, run_id=run_id, image_url=raw_url, outcome="unsuitable", detail=str(exc), seen_keys=keys)
+
+            slice_page_urls = [str(p.get("url") or "").strip() for p in pages if p.get("url")]
+            if not has_unprocessed_slice_items:
+                for u in slice_page_urls:
+                    if u not in retry_pages:
+                        completed_pages.add(u)
+                        slice_new_clean_pages.add(u)
+            slice_pages = max(len(slice_page_urls), 1 if (items or pages) else 0)
+            pages_scanned += slice_pages
+
+            stop_scope = False
+            if slice_non_denied > 0:
+                consecutive_all_denied = 0
+            elif slice_denied >= DENIED_BURST_LIMIT:
+                consecutive_all_denied += 1
+                if consecutive_all_denied >= 2:
+                    hit_gate = "连续遇到 403/401 限流拦截，保留断点暂停"
+                    stop_scope = True
+
+            if not stop_scope:
+                if hit_target:
+                    # IMPORTANT: Never wipe slice_cursor when stopping early due to target_images!
+                    # Only advance to next_cursor when every item in this slice has been processed.
+                    if not has_unprocessed_slice_items:
+                        if isinstance(done, dict) and done.get("exhausted") is True and not retry_pages:
+                            scope_exhausted = True
+                            slice_cursor = ""
+                            hit_target = False
+                        elif isinstance(done, dict) and done.get("next_cursor"):
+                            slice_cursor = str(done.get("next_cursor"))
+                    stop_scope = True
+                elif isinstance(done, dict) and done.get("exhausted") is True:
+                    scope_exhausted = not bool(retry_pages)
+                    if scope_exhausted:
+                        slice_cursor = ""
+                    stop_scope = True
+                else:
+                    next_c = str(done.get("next_cursor") or "") if isinstance(done, dict) else ""
+                    if not next_c or next_c == slice_cursor:
+                        if pages and len(pages) >= slice_limit and pages[-1].get("cursor"):
+                            next_c = str(pages[-1]["cursor"])
+                        else:
+                            scope_exhausted = not bool(retry_pages)
+                            if scope_exhausted:
+                                slice_cursor = ""
+                            stop_scope = True
+                    if not stop_scope:
+                        slice_cursor = next_c
+
+            will_finish = (
+                stop_scope
+                or pages_scanned >= remaining_pages
+                or (remaining_target_images > 0 and ingested >= remaining_target_images)
+            )
+            if will_finish:
+                if hit_gate:
+                    next_status = "partial" if (slice_cursor or ingested > 0 or pages_scanned > 0) else "failed"
+                    next_error = hit_gate
+                elif scope_exhausted:
+                    next_status = "exhausted"
+                    slice_cursor = ""
+                    next_error = ""
+                else:
+                    next_status = "partial"
+                    next_error = ""
+            else:
+                next_status = "collecting"
+                next_error = ""
+
+            # Persist checkpoint after every completed slice so mid-run errors never lose cursor or scan stats.
+            _persist_scope_checkpoint(
+                site_id=site_id,
+                scope_id=scope_id,
+                run_id=run_id,
+                status=next_status,
+                cursor=slice_cursor,
+                last_error=next_error,
+                retry_pages=retry_pages,
+                delta_pages=slice_pages,
+                delta_discovered=slice_discovered,
+                delta_filtered_quality=slice_filtered_quality,
+                delta_failed_items=slice_failed_items,
+                new_clean_pages=slice_new_clean_pages,
+            )
+            _reset_slice_deltas()
+            if will_finish:
+                final_persisted = True
+                break
+
+        if entered_loop and not final_persisted:
+            if hit_gate:
+                final_status = "partial" if (slice_cursor or ingested > 0 or pages_scanned > 0) else "failed"
+                final_error = hit_gate
+            elif scope_exhausted:
+                final_status = "exhausted"
+                slice_cursor = ""
+                final_error = ""
+            else:
+                final_status = "partial"
+                final_error = ""
+            _persist_scope_checkpoint(
+                site_id=site_id,
+                scope_id=scope_id,
+                run_id=run_id,
+                status=final_status,
+                cursor=slice_cursor,
+                last_error=final_error,
+                retry_pages=retry_pages,
+                delta_pages=slice_pages,
+                delta_discovered=slice_discovered,
+                delta_filtered_quality=slice_filtered_quality,
+                delta_failed_items=slice_failed_items,
+                new_clean_pages=slice_new_clean_pages,
+            )
+            _reset_slice_deltas()
+    except CancelledRun:
+        if entered_loop and not final_persisted:
+            has_progress = bool(slice_cursor or ingested > 0 or pages_scanned > 0)
+            _persist_scope_checkpoint(
+                site_id=site_id,
+                scope_id=scope_id,
+                run_id=run_id,
+                status="partial" if has_progress else "pending",
+                cursor=slice_cursor,
+                last_error="",
+                retry_pages=retry_pages,
+                delta_pages=slice_pages,
+                delta_discovered=slice_discovered,
+                delta_filtered_quality=slice_filtered_quality,
+                delta_failed_items=slice_failed_items,
+                new_clean_pages=slice_new_clean_pages,
+            )
+            _reset_slice_deltas()
+        raise
+    except Exception as exc:
+        if entered_loop and not final_persisted:
+            has_progress = bool(slice_cursor or ingested > 0 or pages_scanned > 0)
+            _persist_scope_checkpoint(
+                site_id=site_id,
+                scope_id=scope_id,
+                run_id=run_id,
+                status="partial" if has_progress else "failed",
+                cursor=slice_cursor,
+                last_error=config.redact_secrets(str(exc))[:1000],
+                retry_pages=retry_pages,
+                delta_pages=slice_pages,
+                delta_discovered=slice_discovered,
+                delta_filtered_quality=slice_filtered_quality,
+                delta_failed_items=slice_failed_items,
+                new_clean_pages=slice_new_clean_pages,
+            )
+            _reset_slice_deltas()
+        raise
 
     return {
         "scope_id": scope_id,
@@ -561,14 +742,31 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
         run.status = "running"
         run.started_at = utcnow()
         site.collection_status = "collecting"
+        site.exhaustion_reason = ""
         site.last_error = ""
         site_id = site.id
         adapter_id = run.adapter_id or site.active_adapter_id
 
     # Auto-map and auto-author if site doesn't have an active adapter yet
     if not adapter_id:
+        last_prep_stage = ""
+
+        def _prep_progress(
+            stage: str,
+            detail: str,
+            processed: int | None = None,
+            total: int | None = None,
+            meta: dict[str, Any] | None = None,
+        ) -> None:
+            nonlocal last_prep_stage
+            _check_run_active(run_id)
+            jobs.report_progress(processed=processed, total=total, stage=stage, detail=detail, meta=meta)
+            if stage and stage != last_prep_stage and detail:
+                last_prep_stage = stage
+                _log_run_event(run_id, stage, "running", detail)
+
         _log_run_event(run_id, "map", "running", "站点尚无脚本，先执行结构盘点")
-        map_res = mapper.map_site(site_id)
+        map_res = mapper.map_site(site_id, progress_cb=_prep_progress)
         if map_res.get("merged_into"):
             with db_session() as db:
                 r = db.get(CollectionRun, run_id)
@@ -581,7 +779,7 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
             raise BusinessError(409, "站点在盘点阶段受阻")
 
         _log_run_event(run_id, "author", "running", "盘点完成，开始生成并严格验证采集脚本")
-        auth_res = script_author.author_site_script(site_id, manifest=map_res.get("manifest"))
+        auth_res = script_author.author_site_script(site_id, manifest=map_res.get("manifest"), progress_cb=_prep_progress)
         adapter_id = auth_res["adapter_id"]
 
     with db_session() as db:
@@ -719,7 +917,15 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
         site.needs_coverage_check = final_site_status == "suspect_incomplete"
         site.last_run_at = utcnow()
         if site.schedule_enabled:
-            delay = timedelta(minutes=2) if final_site_status == "partial" else timedelta(days=site.schedule_interval_days)
+            if final_site_status == "partial":
+                if hit_gate:
+                    delay = timedelta(minutes=30)
+                elif pages_used == 0 and not hit_target:
+                    delay = timedelta(minutes=15)
+                else:
+                    delay = timedelta(minutes=2)
+            else:
+                delay = timedelta(days=site.schedule_interval_days)
             site.next_run_at = utcnow() + delay
         site.updated_at = utcnow()
 
@@ -735,13 +941,23 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
         return {"run_id": run_id, "site_status": final_site_status, "run_status": run_status, "reason": reason}
 
 
+def _job_progress_reporter(
+    stage: str,
+    detail: str,
+    processed: int | None = None,
+    total: int | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    jobs.report_progress(processed=processed, total=total, stage=stage, detail=detail, meta=meta, check_lease=True)
+
+
 def _handle_site_map(job: dict[str, Any]):
-    res = mapper.map_site(job["site_id"])
+    res = mapper.map_site(job["site_id"], progress_cb=_job_progress_reporter)
     return "completed", "", res
 
 
 def _handle_site_author(job: dict[str, Any]):
-    res = script_author.author_site_script(job["site_id"])
+    res = script_author.author_site_script(job["site_id"], progress_cb=_job_progress_reporter)
     return "completed", "", res
 
 

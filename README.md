@@ -31,7 +31,7 @@ Production-grade multi-disciplinary visual knowledge collection, verification, A
 
 ## Production Server Deployment Notes
 
-- **Optional Basic Auth**: Set `AUTH_BASIC_USERS="admin:your-strong-password"` (or multiple comma/newline `user:pass` pairs) in `.env`. `frontend-entrypoint.sh` generates `htpasswd` at container startup and Nginx forwards `X-Forwarded-User` to FastAPI audit logs.
+- **Optional password gate**: Set `AUTH_PASSWORD="your-strong-password"` in the Git-ignored `.env`. The workbench shows an in-page password dialog and protects API access with a signed, HttpOnly session cookie. Leave the setting empty to disable the gate. After changing the password, run `docker compose up -d --no-deps --build api frontend` to apply it.
 - **Persistent Secrets**: Set `STORAGE_BACKEND` / environment config cleanly and persist `DATA_DIR/.secrets/provider.key` before configuring provider API keys.
 - **Object Storage**: Set `STORAGE_BACKEND=s3`, `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, and `S3_SECRET_ACCESS_KEY` to store image blobs in S3/MinIO instead of local disk.
 - **Queue Workers**: Scale `worker-collection` and `worker-vision` independently according to site crawling vs. VLM throughput needs.

@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import config, constants, jobs
-from .api import assets, batches, collection, overview, settings, sites
+from .api import assets, auth, batches, collection, overview, settings, sites
 from .errors import BusinessError
 
 
@@ -31,6 +31,7 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=409, content={"detail": str(exc) or "已有任务正在处理该资源"})
 
     application.include_router(overview.router)
+    application.include_router(auth.router)
     application.include_router(sites.router)
     application.include_router(collection.router)
     application.include_router(assets.router)

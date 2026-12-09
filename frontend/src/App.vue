@@ -13,12 +13,16 @@ import {
   ShieldAlert,
   Sun,
 } from "lucide-vue-next";
-import { api } from "./api";
 import ToastContainer from "./components/ui/ToastContainer.vue";
 
 const route = useRoute();
 const theme = ref<"light" | "dark">("light");
-const username = ref("");
+const authEnabled = ref(true);
+const authenticated = ref(false);
+const checkingAccess = ref(true);
+const password = ref("");
+const loginError = ref("");
+const submitting = ref(false);
 
 try {
   if (localStorage.getItem("vk-v2-theme") === "dark") theme.value = "dark";
@@ -35,12 +39,48 @@ watch(
   { immediate: true },
 );
 
-onMounted(async () => {
+async function checkAccess() {
   try {
-    const me = await api<{ username: string }>("/me");
-    username.value = me.username || "";
-  } catch {}
-});
+    const response = await fetch("/api/v1/auth/status");
+    if (!response.ok) throw new Error("无法检查访问状态");
+    const status = await response.json();
+    authEnabled.value = status.enabled;
+    authenticated.value = status.authenticated;
+  } catch {
+    authEnabled.value = true;
+    authenticated.value = false;
+    loginError.value = "暂时无法连接服务，请检查服务状态后重试。";
+  } finally {
+    checkingAccess.value = false;
+  }
+}
+
+async function signIn() {
+  if (submitting.value) return;
+  submitting.value = true;
+  loginError.value = "";
+  try {
+    const response = await fetch("/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: password.value }),
+    });
+    if (!response.ok) {
+      loginError.value = response.status === 401 ? "密码不正确，请重试。" : "登录失败，请检查服务状态后重试。";
+      return;
+    }
+    const status = await response.json();
+    authenticated.value = status.authenticated;
+    password.value = "";
+    if (authenticated.value) loginError.value = "";
+  } catch {
+    loginError.value = "暂时无法连接服务，请稍后重试。";
+  } finally {
+    submitting.value = false;
+  }
+}
+
+onMounted(checkAccess);
 
 const navItems = [
   { path: "/", label: "生产总览", icon: Activity },
@@ -53,7 +93,42 @@ const navItems = [
 </script>
 
 <template>
-  <div class="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+  <div v-if="checkingAccess" class="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-950 dark:text-slate-400">
+    正在检查访问权限…
+  </div>
+  <div v-else-if="authEnabled && !authenticated" class="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div class="fixed inset-0 bg-slate-950/55 backdrop-blur-sm" aria-hidden="true"></div>
+    <section role="dialog" aria-modal="true" aria-labelledby="access-title" class="relative z-10 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-7 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <div class="mb-5 flex h-11 w-11 items-center justify-center rounded-xl bg-sky-50 text-sky-600 dark:bg-sky-400/10 dark:text-sky-300">
+        <Layers class="h-5 w-5" />
+      </div>
+      <h1 id="access-title" class="text-xl font-semibold tracking-tight">输入访问密码</h1>
+      <p class="mt-2 text-sm leading-6 text-slate-500 dark:text-slate-400">验证通过后即可进入知识图文工作台。</p>
+      <form class="mt-6 space-y-4" @submit.prevent="signIn">
+        <label for="access-password" class="block text-sm font-medium">访问密码</label>
+        <input
+          id="access-password"
+          v-model="password"
+          type="password"
+          name="password"
+          autocomplete="current-password"
+          autofocus
+          required
+          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm outline-none transition focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 dark:border-slate-700 dark:bg-slate-950"
+          placeholder="请输入访问密码"
+        />
+        <p v-if="loginError" role="alert" class="text-sm text-rose-600 dark:text-rose-400">{{ loginError }}</p>
+        <button
+          type="submit"
+          :disabled="submitting || !password"
+          class="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
+        >
+          {{ submitting ? "正在验证…" : "进入工作台" }}
+        </button>
+      </form>
+    </section>
+  </div>
+  <div v-else class="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
     <ToastContainer />
     <aside class="sticky top-0 flex h-screen w-56 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
       <router-link to="/" class="flex items-center gap-2.5 border-b border-slate-100 px-4 py-4 dark:border-slate-800">
@@ -107,9 +182,6 @@ const navItems = [
           <span class="font-semibold">{{ route.meta.title }}</span>
         </div>
         <div class="flex items-center gap-3">
-          <span v-if="username" class="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-            {{ username }}
-          </span>
           <button
             type="button"
             class="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"

@@ -93,8 +93,8 @@ onMounted(load);
       <div class="mb-2 flex items-center justify-between"><h3 class="text-xs font-medium text-slate-600 dark:text-slate-300">通知收件人</h3><button type="button" class="text-xs text-sky-600 hover:text-sky-700" @click="addRecipient">添加邮箱</button></div>
       <div class="space-y-2">
         <div v-for="(recipient, index) in form.recipients" :key="index" class="flex gap-2">
-          <input v-model="form.recipients[index]" type="email" autocomplete="email" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100" placeholder="name@example.com" />
-          <button v-if="form.recipients.length > 1" type="button" class="rounded-lg border border-slate-200 px-3 text-xs text-slate-500 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" @click="removeRecipient(index)">移除</button>
+          <input v-model="form.recipients[index]" type="email" autocomplete="email" class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100" placeholder="name@example.com" />
+          <button v-if="form.recipients.length > 1" type="button" class="shrink-0 whitespace-nowrap rounded-lg border border-slate-200 px-3 text-xs text-slate-500 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" @click="removeRecipient(index)">移除</button>
         </div>
       </div>
     </div>

@@ -13,6 +13,7 @@ from .. import config
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob, Job, JobOutbox, Site, SiteScope
 from ..errors import BusinessError
+from ..usage import evaluate_alerts, usage_context
 from . import repository
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,16 @@ def execute(job_id: str, *, heartbeat: bool = True) -> None:
         thread.start()
     token = repository.current_attempt.set((job_id, job["attempt"]))
     try:
-        status, error, result = _dispatch(job)
+        site_id = job.get("site_id") or ""
+        asset_id = job.get("asset_id") or ""
+        if asset_id and not site_id:
+            from ..db.models import Asset
+
+            with db_session() as db:
+                asset = db.get(Asset, asset_id)
+                site_id = asset.source_site_id or "" if asset else ""
+        with usage_context(site_id=site_id, asset_id=asset_id, stage=job.get("kind") or "job"):
+            status, error, result = _dispatch(job)
         repository.finish(job, status=status, result=result, error=error)
     except repository.LeaseLost:
         logger.info("Lease lost for job %s", job_id)
@@ -256,6 +266,10 @@ def maintain(dispatch_fn: Callable[[str, str], None]) -> None:
     _recover_expired()
     _enqueue_due_sites()
     _publish_outbox(dispatch_fn)
+    try:
+        evaluate_alerts()
+    except Exception:
+        logger.exception("Could not evaluate production alerts")
 
 
 def wait_for_job(job_id: str, timeout: int = 180) -> Any:

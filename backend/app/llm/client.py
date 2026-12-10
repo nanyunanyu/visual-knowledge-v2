@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from .. import config, constants
 from ..errors import BusinessError
 from ..jobs import repository as job_repo
+from ..usage import record_model_request, usage_context
 
 
 def _verified_tls_context() -> ssl.SSLContext:
@@ -233,21 +234,52 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
             detail = json.loads(err_body).get("error", {}).get("message") or err_body[:300]
         except Exception:
             detail = err_body[:300] or str(exc)
+        if body is not None:
+            record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
         raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP {exc.code}）：{detail}")) from exc
     except OSError as exc:
+        if body is not None:
+            record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
         raise _provider_conn_error(action, exc) from exc
 
     if "text/event-stream" in ctype or raw.lstrip().startswith("data:") or "\ndata:" in raw:
-        if url.endswith("/responses"):
-            return _response_from_stream(raw, action)
-        return _completion_from_stream(raw, action)
-    try:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError
-        return parsed
-    except ValueError as exc:
-        raise BusinessError(502, f"{action}失败：模型返回非 JSON 内容") from exc
+        try:
+            if url.endswith("/responses"):
+                parsed = _response_from_stream(raw, action)
+            else:
+                parsed = _completion_from_stream(raw, action)
+        except BusinessError:
+            if body is not None:
+                record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
+            raise
+    else:
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError
+        except ValueError as exc:
+            if body is not None:
+                record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
+            raise BusinessError(502, f"{action}失败：模型返回非 JSON 内容") from exc
+    if body is not None:
+        request_status = "failed" if parsed.get("status") in {"failed", "cancelled", "incomplete"} else "succeeded"
+        record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=parsed.get("usage"), status=request_status)
+    return parsed
+
+
+def _usage_provider(url: str) -> str:
+    return usage_provider(url)
+
+
+def usage_provider(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    path = parsed.path.rstrip("/")
+    for endpoint in ("/responses", "/chat/completions", "/models"):
+        if path.endswith(endpoint):
+            path = path[: -len(endpoint)].rstrip("/")
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
 
 
 class ModelLookupInput(BaseModel):

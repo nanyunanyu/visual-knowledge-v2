@@ -15,6 +15,7 @@ const groupedMatrix = computed(() => {
   }
   return groups;
 });
+const pendingAlerts = computed(() => (dash.value?.alerts || []).filter((alert: Data) => alert.status !== "resolved").length);
 
 async function load() {
   loading.value = true;
@@ -22,6 +23,27 @@ async function load() {
     dash.value = await api("/dashboard");
   } finally {
     loading.value = false;
+  }
+}
+
+function money(value: unknown, currency = String(dash.value?.model_currency || "USD")) {
+  return `${Number(value || 0).toFixed(4)} ${currency}`;
+}
+
+function stageLabel(stage: string) {
+  const labels: Record<string, string> = {
+    recognition: "视觉初筛", generation: "知识点生成", audit: "模型审核", audit_fix: "审核修正",
+    site_map: "站点盘点", site_author: "脚本编写", discovery_run: "来源探索", unattributed: "其他",
+  };
+  return labels[stage] || stage;
+}
+
+async function acknowledgeAlert(id: number) {
+  try {
+    await api(`/alerts/${id}/acknowledge`, { method: "POST" });
+    await load();
+  } catch (e) {
+    console.error(e);
   }
 }
 
@@ -89,11 +111,68 @@ onMounted(() => void load());
       <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <div class="text-xs font-medium text-slate-500">AI 模型调用与消耗</div>
         <div class="mt-2 flex items-baseline gap-2 tabular-nums">
-          <span class="text-2xl font-bold">{{ dash.model_calls }}</span>
-          <span class="text-xs text-slate-500">次 · {{ Number(dash.model_tokens || 0).toLocaleString() }} tokens</span>
+          <span class="text-2xl font-bold">{{ money(dash.model_cost_today) }}</span>
+          <span class="text-xs text-slate-500">今日预估费用</span>
+        </div>
+        <div class="mt-1 text-xs text-slate-500 tabular-nums">
+          本月 {{ money(dash.model_cost_month) }} · {{ Number(dash.model_tokens || 0).toLocaleString() }} tokens · {{ dash.model_calls }} 次调用
+        </div>
+        <div v-if="dash.daily_budget || dash.monthly_budget" class="mt-2 space-y-1 text-[11px] text-slate-500">
+          <div v-if="dash.daily_budget">今日预算 {{ money(dash.model_cost_today) }} / {{ money(dash.daily_budget) }}</div>
+          <div v-if="dash.monthly_budget">本月预算 {{ money(dash.model_cost_month) }} / {{ money(dash.monthly_budget) }}</div>
         </div>
       </div>
     </div>
+
+    <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+      <div class="mb-3 flex items-center justify-between">
+        <h2 class="text-sm font-semibold">生产预警</h2>
+        <span class="text-xs text-slate-500">{{ pendingAlerts }} 条待处理</span>
+      </div>
+      <div v-if="!dash.alerts?.length" class="py-5 text-center text-sm text-slate-400">暂无预警</div>
+      <div v-else class="space-y-2">
+        <div v-for="alert in dash.alerts" :key="alert.id" class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-100 px-3 py-2.5 dark:border-slate-800">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2 text-sm font-medium">
+              <span :class="alert.status === 'resolved' ? 'text-emerald-600 dark:text-emerald-400' : alert.severity === 'critical' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'">{{ alert.status === 'resolved' ? '已恢复' : alert.severity === 'critical' ? '严重' : '提醒' }}</span>
+              <span>{{ alert.title }}</span>
+            </div>
+            <p class="mt-0.5 text-xs text-slate-500">{{ alert.detail }}</p>
+          </div>
+          <button v-if="alert.status === 'active'" type="button" class="rounded border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" @click="acknowledgeAlert(alert.id)">确认处理</button>
+          <span v-else-if="alert.status === 'acknowledged'" class="text-xs text-slate-400">已确认</span>
+          <span v-else class="text-xs text-emerald-600 dark:text-emerald-400">{{ fmtDate(alert.resolved_at) }}</span>
+        </div>
+      </div>
+      <p v-if="dash.unknown_cost_calls" class="mt-3 text-[11px] text-slate-400">{{ dash.unknown_cost_calls }} 次调用缺少用量或费率，无法计算费用。</p>
+    </section>
+
+    <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+      <div class="mb-3 flex items-center justify-between">
+        <h2 class="text-sm font-semibold">最近模型费用记录</h2>
+        <span class="text-xs text-slate-400">最近 20 次模型请求</span>
+      </div>
+      <div v-if="!dash.recent_model_usage?.length" class="py-5 text-center text-sm text-slate-400">暂无模型请求记录</div>
+      <div v-else class="overflow-x-auto">
+        <table class="w-full min-w-[720px] text-left text-xs">
+          <thead class="text-slate-500">
+            <tr class="border-b border-slate-100 dark:border-slate-800">
+              <th class="py-2 pr-3 font-medium">时间</th><th class="py-2 pr-3 font-medium">模型／阶段</th><th class="py-2 pr-3 font-medium">站点</th><th class="py-2 pr-3 font-medium">输入／输出 Token</th><th class="py-2 pr-3 font-medium">预估费用</th><th class="py-2 font-medium">状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="entry in dash.recent_model_usage" :key="entry.id" class="border-b border-slate-50 last:border-0 dark:border-slate-800/70">
+              <td class="py-2.5 pr-3 whitespace-nowrap text-slate-500">{{ fmtDate(entry.created_at) }}</td>
+              <td class="py-2.5 pr-3"><div class="font-medium">{{ entry.model }}</div><div class="mt-0.5 text-slate-400">{{ stageLabel(entry.stage) }}</div></td>
+              <td class="py-2.5 pr-3">{{ entry.site_name }}</td>
+              <td class="py-2.5 pr-3 tabular-nums">{{ entry.usage_known ? `${Number(entry.input_tokens).toLocaleString()} / ${Number(entry.output_tokens).toLocaleString()}` : '用量未知' }}</td>
+              <td class="py-2.5 pr-3 tabular-nums">{{ entry.cost === null ? '待定价' : money(entry.cost, entry.currency) }}</td>
+              <td class="py-2.5"><span :class="entry.status === 'succeeded' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'">{{ entry.status === 'succeeded' ? '成功' : '失败' }}</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
     <div v-if="dash" class="grid gap-6 lg:grid-cols-3">
       <section class="rounded-xl border border-slate-200 bg-white p-5 lg:col-span-2 dark:border-slate-800 dark:bg-slate-900">

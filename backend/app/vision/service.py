@@ -16,8 +16,9 @@ from sqlalchemy import select, update
 
 from .. import config, constants, jobs, prompts
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import AiBatchJob, Asset, AssetAnnotation, AssetEvent, ModelUsage, Site
+from ..db.models import AiBatchJob, Asset, AssetAnnotation, AssetEvent, Site
 from ..errors import BusinessError
+from ..usage import usage_context
 from ..llm import client as llm_client
 from ..storage import get_storage
 
@@ -68,23 +69,6 @@ def _encode_image_bytes(raw: bytes, *, edge: int, quality: int) -> str:
 
 def _encode_asset_image(storage_key: str, *, edge: int, quality: int) -> str:
     return _encode_image_bytes(get_storage().read_bytes(storage_key), edge=edge, quality=quality)
-
-
-def _record_usage(*, asset_id: str, site_id: str, stage: str, model: str, usage: dict[str, int], status: str) -> None:
-    if not usage.get("requested"):
-        return
-    with db_session() as db:
-        db.add(
-            ModelUsage(
-                asset_id=asset_id,
-                site_id=site_id,
-                stage=stage,
-                model=model,
-                input_tokens=int(usage.get("prompt_tokens") or 0),
-                output_tokens=int(usage.get("completion_tokens") or 0),
-                status=status,
-            )
-        )
 
 
 def _vision_model_settings() -> tuple[str, str, str]:
@@ -281,9 +265,9 @@ def _run_screening_encoded(
         suffix='\n只返回 JSON：{"relevance":"related|unrelated|uncertain","reason":"...","subject":"...","image_type":"..."}',
     )
     usage: dict[str, Any] = {}
-    status = "failed"
     try:
-        res = _call_vision_responses(base, api_key, model, config.vision_reasoning_effort(), "视觉初筛", prompt, encoded, 16384, usage)
+        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="recognition"):
+            res = _call_vision_responses(base, api_key, model, config.vision_reasoning_effort(), "视觉初筛", prompt, encoded, 16384, usage)
         parsed = _parse_json_dict(res)
         rel = str(parsed.get("relevance") or "").strip()
         if rel not in {"related", "unrelated", "uncertain"}:
@@ -297,14 +281,11 @@ def _run_screening_encoded(
             target = str(context.get("subject") or "")
             if target and subject != target and not _same_major(subject, target):
                 rel, subject, image_type, reason = "unrelated", "", "", f"与目标学科不符：{reason}"
-        status = "succeeded"
         return {"relevance": rel, "reason": reason, "subject": subject, "image_type": image_type}
     except BusinessError:
         raise
     except Exception as exc:
         raise BusinessError(502, f"视觉初筛返回异常：{exc}") from exc
-    finally:
-        _record_usage(asset_id=usage_asset_id, site_id=usage_site_id, stage="recognition", model=model, usage=usage, status=status)
 
 
 def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str, str]) -> dict[str, str]:
@@ -350,10 +331,9 @@ def _run_generation_encoded(
         active_prompt = base_prompt
 
     usage: dict[str, Any] = {}
-    status = "failed"
     problem: _DraftProblem | None = None
-    try:
-        for attempt in range(2):
+    for attempt in range(2):
+        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="audit_fix" if fix_context else "generation"):
             res = _call_vision_responses(
                 base,
                 api_key,
@@ -365,40 +345,29 @@ def _run_generation_encoded(
                 32768,
                 usage,
             )
-            try:
-                parsed = _parse_json_dict(res)
-                accepted = _accept_generation(parsed, subject, image_type or "专业图像")
-                status = "succeeded"
-                return accepted
-            except _UnsupportedImage:
-                status = "succeeded"
-                raise
-            except BusinessError:
-                raise
-            except _DraftProblem as exc:
-                problem = exc
-            except Exception:
-                problem = _DraftProblem("模型未返回可解析的知识点 JSON", 0, None)
-            if attempt == 1:
-                break
-            draft_str = json.dumps(problem.draft, ensure_ascii=False) if problem.draft else ""
-            exp_body = prompts.render_prompt(
-                "vision_expansion",
-                {"reason": problem.reason, "han_count": str(problem.han), "draft": draft_str},
-                suffix=f"\n上一稿：{draft_str}" if "{{draft}}" not in prompts.raw_template("vision_expansion") else "",
-            )
-            active_prompt = f"{base_prompt}\n\n{exp_body}"
-        assert problem is not None
-        raise BusinessError(502, f"{problem.reason}（实测 {problem.han} 个汉字）")
-    finally:
-        _record_usage(
-            asset_id=usage_asset_id,
-            site_id=usage_site_id,
-            stage="audit_fix" if fix_context else "generation",
-            model=model,
-            usage=usage,
-            status=status,
+        try:
+            parsed = _parse_json_dict(res)
+            accepted = _accept_generation(parsed, subject, image_type or "专业图像")
+            return accepted
+        except _UnsupportedImage:
+            raise
+        except BusinessError:
+            raise
+        except _DraftProblem as exc:
+            problem = exc
+        except Exception:
+            problem = _DraftProblem("模型未返回可解析的知识点 JSON", 0, None)
+        if attempt == 1:
+            break
+        draft_str = json.dumps(problem.draft, ensure_ascii=False) if problem.draft else ""
+        exp_body = prompts.render_prompt(
+            "vision_expansion",
+            {"reason": problem.reason, "han_count": str(problem.han), "draft": draft_str},
+            suffix=f"\n上一稿：{draft_str}" if "{{draft}}" not in prompts.raw_template("vision_expansion") else "",
         )
+        active_prompt = f"{base_prompt}\n\n{exp_body}"
+    assert problem is not None
+    raise BusinessError(502, f"{problem.reason}（实测 {problem.han} 个汉字）")
 
 
 def _run_generation(
@@ -447,19 +416,16 @@ def _run_audit_encoded(
         suffix='\n只返回 JSON：{"passed":true,"blocking_issues":[{"category":"图片有误未指出|知识点错误|过度推理|图文不符|图像不可用","detail":"..."}],"summary":"...","fix_instruction":"..."}',
     )
     usage: dict[str, Any] = {}
-    status = "failed"
     try:
-        res = _call_vision_responses(base, api_key, model, effort, "模型审核", prompt, encoded, 16384, usage)
+        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="audit"):
+            res = _call_vision_responses(base, api_key, model, effort, "模型审核", prompt, encoded, 16384, usage)
         parsed = _parse_json_dict(res)
         out = _accept_audit(parsed)
-        status = "succeeded"
         return out
     except BusinessError:
         raise
     except Exception as exc:
         raise BusinessError(502, f"模型审核结果解析失败：{exc}") from exc
-    finally:
-        _record_usage(asset_id=usage_asset_id, site_id=usage_site_id, stage="audit", model=model, usage=usage, status=status)
 
 
 def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], settings: tuple[str, str, str, str]) -> dict[str, Any]:

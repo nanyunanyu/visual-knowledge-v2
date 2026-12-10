@@ -7,6 +7,7 @@ from .. import config, prompts
 from ..collection import sandbox_client
 from ..discovery import service as discovery_svc
 from ..llm import client as llm_client
+from ..usage import BillingSettingsInput, billing_settings, save_billing_settings
 
 router = APIRouter(prefix="/api/v1")
 
@@ -39,6 +40,7 @@ def get_settings():
         "audit": config.public_profile("audit"),
         "collector": config.collector_options(),
         "discovery": discovery_svc.discovery_config(),
+        "billing": billing_settings(),
         "sandbox": sandbox_client.check_health(),
         "prompts": prompts.get_prompts(),
     }
@@ -62,6 +64,11 @@ def save_audit(payload: config.AuditSettingsInput):
 @router.post("/settings/collector")
 def save_collector(payload: config.CollectorSettingsInput):
     return config.save_collector_options(payload)
+
+
+@router.post("/settings/billing")
+def save_billing(payload: BillingSettingsInput):
+    return save_billing_settings(payload)
 
 
 @router.post("/settings/{kind}/models")

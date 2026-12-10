@@ -108,7 +108,7 @@ onMounted(() => void load());
     <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h2 class="text-sm font-semibold">AI 模型调用与消耗</h2>
-        <button type="button" class="text-xs text-slate-500 hover:text-sky-600" @click="router.push('/settings')">费率与预算设置 →</button>
+        <button type="button" class="text-xs text-slate-500 hover:text-sky-600" @click="router.push('/alerts')">费率与预算设置 →</button>
       </div>
       <div class="mt-4 grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
         <div class="min-w-0">

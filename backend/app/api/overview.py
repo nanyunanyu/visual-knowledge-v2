@@ -13,7 +13,8 @@ from ..collection import sandbox_client
 from ..db import db_session
 from ..db.models import Asset, AssetAnnotation, CollectionRun, ModelUsage, Site
 from ..discovery import service as discovery_svc
-from ..usage import billing_settings, budget_periods
+from ..billing.settings import billing_settings
+from ..billing.statistics import summarize_usage
 
 router = APIRouter()
 
@@ -38,7 +39,6 @@ def me(x_forwarded_user: str | None = Header(default=None)):
 @router.get("/api/v1/dashboard")
 def dashboard() -> dict[str, Any]:
     now = datetime.now(timezone.utc)
-    day_start, month_start, _, _ = budget_periods(now)
     billing = billing_settings()
     with db_session() as db:
         total_assets = db.scalar(select(func.count(Asset.id))) or 0
@@ -108,22 +108,7 @@ def dashboard() -> dict[str, Any]:
             .order_by(CollectionRun.created_at.desc())
             .limit(10)
         ).all()
-        usage_row = db.execute(select(func.count(ModelUsage.id), func.coalesce(func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens), 0))).first()
-        usage_today = db.execute(
-            select(
-                func.count(ModelUsage.id),
-                func.coalesce(func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens), 0),
-            ).where(ModelUsage.created_at >= day_start, ModelUsage.created_at < now)
-        ).first()
-        usage_month = db.execute(
-            select(
-                func.count(ModelUsage.id),
-                func.coalesce(func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens), 0),
-            ).where(ModelUsage.created_at >= month_start, ModelUsage.created_at < now)
-        ).first()
-        cost_today = db.scalar(select(func.coalesce(func.sum(ModelUsage.cost), 0)).where(ModelUsage.created_at >= day_start, ModelUsage.created_at < now, ModelUsage.currency == billing["currency"])) or 0
-        cost_month = db.scalar(select(func.coalesce(func.sum(ModelUsage.cost), 0)).where(ModelUsage.created_at >= month_start, ModelUsage.created_at < now, ModelUsage.currency == billing["currency"])) or 0
-        unknown_cost_calls = db.scalar(select(func.count(ModelUsage.id)).where(ModelUsage.cost.is_(None))) or 0
+        usage = summarize_usage(db, as_of=now)
         recent_model_usage = db.execute(
             select(ModelUsage, Site.name)
             .outerjoin(Site, Site.id == ModelUsage.site_id)
@@ -155,18 +140,18 @@ def dashboard() -> dict[str, Any]:
             }
             for r, sname in recent_runs
         ],
-        "model_calls": int(usage_row[0]) if usage_row else 0,
-        "model_tokens": int(usage_row[1]) if usage_row else 0,
-        "model_calls_today": int(usage_today[0]) if usage_today else 0,
-        "model_tokens_today": int(usage_today[1]) if usage_today else 0,
-        "model_calls_month": int(usage_month[0]) if usage_month else 0,
-        "model_tokens_month": int(usage_month[1]) if usage_month else 0,
-        "model_cost_today": float(cost_today),
-        "model_cost_month": float(cost_month),
+        "model_calls": usage["total"]["calls"],
+        "model_tokens": usage["total"]["tokens"],
+        "model_calls_today": usage["today"]["calls"],
+        "model_tokens_today": usage["today"]["tokens"],
+        "model_calls_month": usage["month"]["calls"],
+        "model_tokens_month": usage["month"]["tokens"],
+        "model_cost_today": float(usage["today"]["costs"].get(billing["currency"], "0")),
+        "model_cost_month": float(usage["month"]["costs"].get(billing["currency"], "0")),
         "model_currency": billing["currency"],
         "daily_budget": billing["daily_budget"],
         "monthly_budget": billing["monthly_budget"],
-        "unknown_cost_calls": int(unknown_cost_calls),
+        "unknown_cost_calls": usage["total"]["unknown_cost_calls"],
         "recent_model_usage": [
             {
                 "id": row.id,

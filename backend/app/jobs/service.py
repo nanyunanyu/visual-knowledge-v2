@@ -15,6 +15,7 @@ from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob
 from ..errors import BusinessError
 from ..alerts.email import dispatch_email_events
 from ..alerts.service import evaluate_alerts
+from ..usage_reports.service import enqueue_due_report
 from ..usage import usage_context
 from . import repository
 
@@ -268,6 +269,10 @@ def maintain(dispatch_fn: Callable[[str, str], None]) -> None:
     _recover_expired()
     _enqueue_due_sites()
     _publish_outbox(dispatch_fn)
+    try:
+        enqueue_due_report()
+    except Exception:
+        logger.exception("Could not schedule usage report")
     try:
         evaluate_alerts()
     except Exception:

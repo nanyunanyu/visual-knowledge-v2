@@ -21,7 +21,7 @@ def test_email_settings_encrypt_password_and_normalize_recipients(isolated_env):
 
 
 def test_trigger_event_is_queued_once_and_dispatched(isolated_env, monkeypatch):
-    from app.alerts import email as email_module
+    from app.notifications import smtp as email_module
 
     save_email_settings(EmailSettingsInput(
         enabled=True, host="smtp.example.com", port=587, security="starttls", sender_email="alerts@example.com",
@@ -47,7 +47,7 @@ def test_trigger_event_is_queued_once_and_dispatched(isolated_env, monkeypatch):
 
 
 def test_failed_delivery_retries_and_recovery_gets_own_event(isolated_env, monkeypatch):
-    from app.alerts import email as email_module
+    from app.notifications import smtp as email_module
 
     save_email_settings(EmailSettingsInput(
         enabled=True, host="smtp.example.com", port=587, security="starttls", sender_email="alerts@example.com",

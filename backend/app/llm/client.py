@@ -311,16 +311,26 @@ def _resolve_connection(kind: str, payload: ModelLookupInput) -> tuple[str, str]
     return base, key
 
 
-def list_models(kind: str, payload: ModelLookupInput) -> dict[str, Any]:
+def model_catalog(kind: str, payload: ModelLookupInput) -> tuple[str, list[dict[str, Any]]]:
     if kind not in {"agent", "vision", "audit"}:
         raise BusinessError(404, "未知模型类型")
     base, key = _resolve_connection(kind, payload)
     result = provider_request(base + "/models", key, "获取模型列表", None, timeout=30)
     raw = result.get("data")
     if not isinstance(raw, list):
-        return {"models": []}
-    ids = sorted({str(item.get("id") or "").strip() for item in raw if isinstance(item, dict) and item.get("id")})
-    return {"models": [{"id": mid} for mid in ids]}
+        return usage_provider(base), []
+    models = {}
+    for item in raw:
+        if isinstance(item, dict) and item.get("id"):
+            model_id = str(item["id"]).strip()
+            if model_id:
+                models.setdefault(model_id, {**item, "id": model_id})
+    return usage_provider(base), [models[key] for key in sorted(models)]
+
+
+def list_models(kind: str, payload: ModelLookupInput) -> dict[str, Any]:
+    _, models = model_catalog(kind, payload)
+    return {"models": [{"id": item["id"]} for item in models]}
 
 
 def test_model_config(kind: str, payload: ModelTestInput) -> dict[str, Any]:

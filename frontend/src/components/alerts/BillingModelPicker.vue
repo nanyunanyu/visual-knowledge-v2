@@ -1,0 +1,74 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+import { toast } from "../../api";
+import { fetchBillingModels, type BillingCatalog, type ProfileKind } from "../../api/alerts";
+import AppDialog from "../ui/AppDialog.vue";
+
+const props = defineProps<{ currency: string }>();
+const emit = defineEmits<{ apply: [catalog: BillingCatalog] }>();
+const open = ref(false);
+const kind = ref<ProfileKind>("agent");
+const loading = ref(false);
+const catalog = ref<BillingCatalog | null>(null);
+const selected = ref<string[]>([]);
+const search = ref("");
+const visibleModels = computed(() => catalog.value?.models.filter((item) => item.model.toLowerCase().includes(search.value.toLowerCase())) || []);
+
+async function fetchModels() {
+  loading.value = true;
+  catalog.value = null;
+  selected.value = [];
+  try {
+    catalog.value = await fetchBillingModels(kind.value);
+    toast.success('获取到 ' + catalog.value.models.length + ' 个模型');
+  } catch (error) {
+    toast.error((error as Error).message);
+  } finally {
+    loading.value = false;
+  }
+}
+function apply() {
+  if (!catalog.value) return;
+  emit("apply", { provider: catalog.value.provider, models: catalog.value.models.filter((item) => selected.value.includes(item.model)) });
+  open.value = false;
+}
+</script>
+
+<template>
+  <button type="button" class="rounded-lg border border-slate-200 px-3 py-1.5 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" @click="open = true">获取模型</button>
+  <AppDialog v-model:open="open" title="获取模型与单价" max-width="max-w-3xl">
+    <div class="space-y-4 text-sm">
+      <p class="text-xs leading-5 text-slate-500">使用已保存的模型连接。服务商价格优先，LiteLLM 公开参考价补齐；公开价格可能与中转实际收费不同。应用后仍需保存费率配置。</p>
+      <div class="flex flex-wrap gap-2">
+        <label class="flex items-center gap-2">模型连接
+          <select v-model="kind" :disabled="loading" class="rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950" @change="catalog = null; selected = []">
+            <option value="agent">Agent</option><option value="vision">视觉</option><option value="audit">审核（沿用现有回退规则）</option>
+          </select>
+        </label>
+        <button type="button" :disabled="loading" class="rounded-lg bg-slate-900 px-3 py-2 text-white disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950" @click="fetchModels">{{ loading ? '获取中…' : '获取模型及单价' }}</button>
+      </div>
+      <template v-if="catalog">
+        <p class="break-all text-xs text-slate-500">服务商：{{ catalog.provider }}</p>
+        <input v-model="search" aria-label="搜索模型" placeholder="搜索模型 ID" class="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950" />
+        <div class="flex items-center justify-between text-xs">
+          <button type="button" class="text-sky-600" @click="selected = visibleModels.map((item) => item.model)">选择当前结果</button>
+          <button type="button" class="text-slate-500" @click="selected = []">取消选择</button>
+        </div>
+        <div class="max-h-80 space-y-2 overflow-y-auto">
+          <label v-for="item in visibleModels" :key="item.model" class="flex items-start gap-3 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+            <input v-model="selected" type="checkbox" :value="item.model" class="mt-1" />
+            <span class="min-w-0 space-y-1">
+              <span class="block break-all font-medium">{{ item.model }}</span>
+              <span v-if="item.input_price_per_million !== null && item.output_price_per_million !== null" class="block text-xs text-slate-500">输入 {{ item.input_price_per_million }} / 输出 {{ item.output_price_per_million }} {{ item.currency }}／百万 token · {{ item.price_source }}{{ item.reference_price ? '（参考价）' : '（服务商价格）' }}</span>
+              <span v-else class="block text-xs text-amber-600">{{ item.price_error }}</span>
+              <span v-if="item.currency !== props.currency && item.input_price_per_million !== null" class="block text-xs text-amber-600">与账单币种 {{ props.currency }} 不一致，添加后需手动填写目标币种价格。</span>
+              <span v-if="item.price_fetched_at" class="block text-xs text-slate-400">获取于 {{ new Date(item.price_fetched_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}（北京时间）</span>
+            </span>
+          </label>
+          <p v-if="!visibleModels.length" class="py-5 text-center text-slate-400">暂无匹配模型</p>
+        </div>
+        <button type="button" :disabled="!selected.length" class="rounded-lg bg-slate-900 px-3 py-2 text-white disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950" @click="apply">添加已选模型（{{ selected.length }}）</button>
+      </template>
+    </div>
+  </AppDialog>
+</template>

@@ -10,7 +10,6 @@ const auditForm = ref({ base_url: "", api_key: "", clear_api_key: false, model: 
 const collectorForm = ref({ policy: "open", allow_private_hosts: false, max_image_mib: 20, resolution_mode: "any", custom_long_edge: 1280, custom_short_edge: 720, max_pages_per_run: 120 });
 const promptDrafts = ref<Record<string, string>>({});
 const modelsList = ref<Record<string, string[]>>({ agent: [], vision: [], audit: [] });
-const billingForm = ref<Data>({ currency: "USD", daily_budget: null, monthly_budget: null, rates: [] });
 
 async function load() {
   try {
@@ -20,34 +19,9 @@ async function load() {
     Object.assign(visionForm.value, res.vision, { api_key: "", clear_api_key: false });
     Object.assign(auditForm.value, res.audit, { api_key: "", clear_api_key: false });
     Object.assign(collectorForm.value, res.collector);
-    Object.assign(billingForm.value, res.billing || { currency: "USD", daily_budget: null, monthly_budget: null, rates: [] });
     const map: Record<string, string> = {};
     for (const p of res.prompts?.items || []) map[p.key] = p.value;
     promptDrafts.value = map;
-  } catch (e) {
-    toast.error((e as Error).message);
-  }
-}
-
-function addRate() {
-  billingForm.value.rates.push({ provider: "", model: "", input_price_per_million: 0, output_price_per_million: 0, currency: billingForm.value.currency || "USD" });
-}
-
-function removeRate(index: number) {
-  billingForm.value.rates.splice(index, 1);
-}
-
-async function saveBilling() {
-  try {
-    const payload = {
-      ...billingForm.value,
-      daily_budget: billingForm.value.daily_budget === "" ? null : billingForm.value.daily_budget,
-      monthly_budget: billingForm.value.monthly_budget === "" ? null : billingForm.value.monthly_budget,
-      rates: billingForm.value.rates.map((rate: Data) => ({ ...rate, currency: billingForm.value.currency })),
-    };
-    await api("/settings/billing", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    toast.success("费用与预算配置已保存");
-    await load();
   } catch (e) {
     toast.error((e as Error).message);
   }
@@ -220,43 +194,6 @@ onMounted(() => void load());
         </div>
       </section>
     </div>
-
-    <section class="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs dark:border-slate-800 dark:bg-slate-900">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 class="text-sm font-semibold">Token 费率与预算预警</h2>
-          <p class="mt-1 text-slate-500">费率按服务商 API 地址和模型 ID 匹配；费用按每百万输入／输出 token 计算。</p>
-        </div>
-        <button type="button" class="rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500" @click="saveBilling">保存配置</button>
-      </div>
-      <div class="grid gap-3 md:grid-cols-3">
-        <div>
-          <label class="mb-1 block text-slate-500">币种</label>
-          <input v-model="billingForm.currency" maxlength="3" class="w-full rounded border border-slate-200 px-2 py-1.5 uppercase dark:border-slate-700 dark:bg-slate-950" placeholder="USD" />
-        </div>
-        <div>
-          <label class="mb-1 block text-slate-500">每日预算（留空关闭）</label>
-          <input v-model.number="billingForm.daily_budget" type="number" min="0" step="0.01" class="w-full rounded border border-slate-200 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
-        </div>
-        <div>
-          <label class="mb-1 block text-slate-500">每月预算（留空关闭）</label>
-          <input v-model.number="billingForm.monthly_budget" type="number" min="0" step="0.01" class="w-full rounded border border-slate-200 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
-        </div>
-      </div>
-      <div class="flex items-center justify-between">
-        <h3 class="font-semibold">模型单价</h3>
-        <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700" @click="addRate">添加模型</button>
-      </div>
-      <div v-if="!billingForm.rates.length" class="rounded border border-dashed border-slate-200 p-3 text-center text-slate-400 dark:border-slate-700">尚未配置费率，模型请求仍会记录 token 用量。</div>
-      <div v-for="(rate, index) in billingForm.rates" :key="index" class="grid gap-2 rounded-lg border border-slate-100 p-3 md:grid-cols-12 dark:border-slate-800">
-        <input v-model="rate.provider" class="md:col-span-4 rounded border border-slate-200 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950" placeholder="服务商 API 地址，如 https://api.example.com/v1" />
-        <input v-model="rate.model" class="md:col-span-2 rounded border border-slate-200 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950" placeholder="模型 ID" />
-        <input v-model.number="rate.input_price_per_million" type="number" min="0" step="0.000001" class="md:col-span-2 rounded border border-slate-200 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950" placeholder="输入价 / 百万 token" />
-        <input v-model.number="rate.output_price_per_million" type="number" min="0" step="0.000001" class="md:col-span-2 rounded border border-slate-200 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950" placeholder="输出价 / 百万 token" />
-        <button type="button" class="md:col-span-2 rounded border border-rose-200 px-2 py-1.5 text-rose-600 dark:border-rose-900" @click="removeRate(index)">删除</button>
-      </div>
-      <p class="text-[11px] text-slate-400">费用预警在预算达到 80% 和 100% 时触发。生产异常规则：单站自上次成功入库后消耗 50 万 token 仍无新增，或监控期间 3 小时未成功入库。历史调用保留当时费率；缺少用量或费率时显示为未知／待定价。</p>
-    </section>
 
     <!-- Collector Strategy -->
     <section class="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs dark:border-slate-800 dark:bg-slate-900">

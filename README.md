@@ -7,7 +7,7 @@ Production-grade multi-disciplinary visual knowledge collection, verification, A
 - **Web Workbench**: Vue 3 + TypeScript + Tailwind CSS v4 + Reka UI (`frontend/`)
 - **Control Plane & API**: FastAPI + SQLAlchemy 2.0 + Alembic (`backend/app/`)
 - **Database**: PostgreSQL 16 (3-layer domain model: `Site` / `SiteScope` ↔ `CollectionRun` ↔ `DeliveryBatch` / `ImageAsset` / `AssetAnnotation`)
-- **Async Execution**: Redis 7.4 + Celery (3 isolated queues: `collection`, `vision`, `maintenance` + Celery Beat)
+- **Async Execution**: Redis 7.4 + Celery (4 isolated queues: `collection`, `vision`, `maintenance`, `notifications` + Celery Beat)
 - **Script Isolation**: Dedicated `script-sandbox` container + `egress-proxy` (blocks private/loopback/metadata IPs, allows TCP 80/443 public egress only)
 - **Object Storage**: `BlobStorage` abstraction (`STORAGE_BACKEND=local|s3`) with hash-bucketed local directories (`buckets/{sha256[:2]}/{sha256[2:4]}/{sha256}.{ext}`) and S3/MinIO support
 
@@ -83,3 +83,73 @@ cd ../frontend
 npm install
 npm run build
 ```
+
+
+## 费率、预算与定时用量汇总
+
+在 **生产预警（/alerts）** 页面配置“Token 费率与预算预警”和“定时用量汇总”。仪表盘的费率入口也指向此页；系统设置页仅保留模型、采集策略和提示词等配置。
+
+### 模型与单价
+
+“获取模型”选择已保存的 Agent／视觉／审核连接，审核连接沿用原有视觉模型回退规则。服务端获取模型列表和价格，API Key 不返回浏览器。当前服务商价格适配支持 OpenRouter 的 pricing.prompt／pricing.completion；缺少服务商价格时，从 LiteLLM 公开目录按完整模型 ID 精确匹配 USD 参考价，不猜测模型别名。价格均转换为每百万输入／输出 token 单价，公开目录缓存一小时，网络超时十秒。
+
+结果勾选后才添加到表单，按服务商 API 地址与模型 ID 去重，已有手动费率保留。价格缺失时留空并在保存前要求补齐，不能自动按零计费。币种不一致时在获取结果中展示参考价，添加到表单后需手动填写目标币种单价，不自动换汇。自动价格记录来源、获取时间和参考价标识；手动修改后标记为手动配置。修改价格只影响新调用，历史费用使用调用时的价格快照。
+
+### 汇总发送
+
+先在同一页面下方保存 SMTP、发件人和收件人，再启用汇总。汇总与生产预警邮件的开关独立，共用 SMTP 和收件人。默认关闭、每小时一次；可选择分钟／小时／天，输入正整数，范围为 1 分钟至 365 天。启用或修改间隔后等待一个完整间隔；重复保存相同配置不重置计时。“立即发送”无需启用周期汇总，提交后显示排队和投递状态。
+
+邮件包含当天 token、全部历史累计 token、当天费用、累计费用和统计截止时间。“当天”按 Asia/Shanghai 零点划分；token 为已知输入与输出之和；费用为历史已保存金额，按币种分别列出。未知用量、未定价调用单独提示，零消耗仍发送。
+
+配置、下一次执行时间和邮件快照保存在 PostgreSQL。维护任务仅生成汇总，notifications worker 负责投递，避免汇总 SMTP 阻塞维护任务。调度使用事务锁及唯一去重键，停机恢复只生成一份最新汇总。投递使用三分钟租约，最多尝试五次，重试间隔为 30 秒、1 分钟、2 分钟、4 分钟；重试复用原始快照。关闭或修改周期配置会取消尚未发送的旧周期记录，已经开始的 SMTP 发送可能完成。SMTP 采用至少一次投递语义，远端接收成功但本地未记录成功时仍可能重发。
+
+### 部署
+
+更新代码后先构建镜像、执行数据库迁移，再启动各服务：
+
+```bash
+docker compose build api frontend
+docker compose run --rm migrations
+docker compose up -d api collector vision maintenance notifications beat frontend
+```
+
+迁移 0004_usage_reports 只新增汇总投递表及其索引，保留已有费率、SMTP 密码密文和历史调用。无需新增环境变量。运行定时汇总需要 maintenance、beat、notifications 三个服务在线。
+
+### 模块及文件清单
+
+新增目录与文件：
+
+| 位置 | 文件和职责 |
+| --- | --- |
+| backend/app/billing/ | __init__.py；settings.py（费率、预算及校验）；catalog.py（模型目录编排）；pricing.py（价格适配和缓存）；statistics.py（只读聚合） |
+| backend/app/notifications/ | __init__.py；smtp.py（共享配置、加密凭据和 SMTP 发送） |
+| backend/app/usage_reports/ | __init__.py；settings.py（持久化配置与状态）；service.py（调度、快照与邮件内容）；delivery.py（租约、投递与重试） |
+| backend/migrations/versions/ | 0004_usage_reports.py（汇总投递表与索引） |
+| frontend/src/api/ | alerts.ts（计费和汇总接口的类型、请求方法） |
+| frontend/src/components/alerts/ | BillingSettingsCard.vue、BillingModelPicker.vue、UsageReportSettings.vue |
+| backend/tests/ | test_billing_catalog.py、test_usage_summary.py、test_usage_reports.py、test_usage_report_api.py |
+
+修改的现有文件：
+
+| 文件 | 改动 |
+| --- | --- |
+| frontend/src/views/SettingsView.vue | 移除计费卡片与状态逻辑 |
+| frontend/src/views/AlertsView.vue | 组合计费、汇总和邮件组件，保存 SMTP 后刷新可用状态 |
+| frontend/src/views/DashboardView.vue | 费率入口改为 /alerts |
+| frontend/src/components/alerts/AlertEmailSettings.vue | 说明 SMTP 共用关系并发出保存事件 |
+| backend/app/usage.py | 保留调用记账，兼容原有计费导出 |
+| backend/app/llm/client.py | 提供保留元数据的模型目录，兼容原列表响应 |
+| backend/app/api/alerts.py | 新增计费、模型目录与汇总接口 |
+| backend/app/api/overview.py | 复用统一用量统计 |
+| backend/app/alerts/email.py | 预警投递复用共享 SMTP |
+| backend/app/db/models.py | 新增 UsageReportDelivery 模型 |
+| backend/app/jobs/service.py | 维护任务生成到期汇总 |
+| backend/app/jobs/celery_app.py | 注册独立汇总投递任务和周期扫描 |
+| compose.yaml | 新增 notifications worker |
+| backend/tests/test_alerts_api.py | 验证计费新旧接口兼容 |
+| backend/tests/test_alert_email.py | 将 SMTP 测试替身指向共享模块 |
+| README.md | 配置、统计、投递、部署与文件说明 |
+
+依赖方向：调用记账依赖计费配置；汇总依赖只读统计与共享 SMTP；任务层只负责调用服务。原有 GET /api/v1/settings 的 billing 字段及 POST /api/v1/settings/billing 继续兼容。
+
+新增接口（均带 /api/v1 前缀）：GET／PUT /alerts/billing-settings、POST /alerts/billing-models、GET／PUT /alerts/usage-reports/settings、POST /alerts/usage-reports/send（返回 202）。汇总配置字段为 enabled 和 interval_minutes；模型目录输入为 kind（agent、vision、audit）。

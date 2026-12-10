@@ -1,0 +1,47 @@
+/** Typed contracts for billing and usage reports; shared transport remains in api.ts. */
+import { api } from "../api";
+
+export type ProfileKind = "agent" | "vision" | "audit";
+export interface ModelRate {
+  provider: string;
+  model: string;
+  input_price_per_million: number;
+  output_price_per_million: number;
+  currency: string;
+  price_source: string;
+  price_fetched_at: string | null;
+  reference_price: boolean;
+}
+export interface BillingSettings {
+  currency: string;
+  daily_budget: number | null;
+  monthly_budget: number | null;
+  rates: ModelRate[];
+}
+export interface ModelCandidate extends Omit<ModelRate, "provider" | "input_price_per_million" | "output_price_per_million"> {
+  input_price_per_million: number | null;
+  output_price_per_million: number | null;
+  price_error: string;
+}
+export interface BillingCatalog { provider: string; models: ModelCandidate[] }
+export interface UsageReportSettings {
+  enabled: boolean;
+  interval_minutes: number;
+  next_run_at: string | null;
+  smtp_ready: boolean;
+  last_sent_at: string | null;
+  last_delivery_id: number | null;
+  last_status: "pending" | "sending" | "sent" | "failed" | "cancelled" | null;
+  last_error: string;
+  attempts: number;
+}
+
+function json(method: string, body: unknown): RequestInit {
+  return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+}
+export const getBillingSettings = () => api<BillingSettings>("/alerts/billing-settings");
+export const saveBillingSettings = (value: BillingSettings) => api<BillingSettings>("/alerts/billing-settings", json("PUT", value));
+export const fetchBillingModels = (kind: ProfileKind) => api<BillingCatalog>("/alerts/billing-models", json("POST", { kind }));
+export const getUsageReportSettings = () => api<UsageReportSettings>("/alerts/usage-reports/settings");
+export const saveUsageReportSettings = (value: { enabled: boolean; interval_minutes: number }) => api<UsageReportSettings>("/alerts/usage-reports/settings", json("PUT", value));
+export const sendUsageReport = () => api<{ id: number; status: string }>("/alerts/usage-reports/send", { method: "POST" });

@@ -125,6 +125,12 @@ services:
     command: ["celery", "-A", "app.jobs.celery_app", "worker", "-Q", "maintenance", "-c", "1", "-l", "INFO", "-n", "maintenance@%h"]
     init: true
 
+  notifications:
+    <<: *backend
+    restart: unless-stopped
+    command: ["celery", "-A", "app.jobs.celery_app", "worker", "-Q", "notifications", "-c", "1", "-l", "INFO", "-n", "notifications@%h"]
+    init: true
+
   beat:
     <<: *backend
     restart: unless-stopped

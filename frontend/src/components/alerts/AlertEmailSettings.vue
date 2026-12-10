@@ -2,6 +2,7 @@
 import { onMounted, ref } from "vue";
 import { api, toast, type Data } from "../../api";
 
+const emit = defineEmits<{ saved: [] }>();
 const form = ref<Data>({ enabled: false, host: "", port: 587, security: "starttls", username: "", password: "", clear_password: false, password_configured: false, sender_email: "", sender_name: "生产预警", recipients: [""] });
 const saving = ref(false);
 const testing = ref(false);
@@ -25,6 +26,7 @@ async function save() {
     const saved = await api<Data>("/alerts/email-settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
     form.value = { ...saved, password: "", clear_password: false, recipients: saved.recipients.length ? [...saved.recipients] : [""] };
     toast.success("SMTP 通知配置已保存");
+    emit("saved");
   } catch (error) {
     toast.error((error as Error).message);
   } finally {
@@ -51,7 +53,7 @@ onMounted(load);
   <section class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
     <div class="mb-4">
       <h2 class="text-sm font-semibold">邮件通知设置</h2>
-      <p class="mt-1 text-xs leading-5 text-slate-500">预警触发和恢复时发送邮件。持续中的同一条预警不会重复发送。</p>
+      <p class="mt-1 text-xs leading-5 text-slate-500">此 SMTP 配置和收件人供预警与用量汇总共用。预警触发和恢复时发送邮件，持续中的同一条预警不会重复发送。</p>
     </div>
 
     <label class="mb-5 flex items-center gap-2 text-sm">

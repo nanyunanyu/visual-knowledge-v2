@@ -25,7 +25,12 @@ celery.conf.update(
             "task": "v2.maintain",
             "schedule": 2.0,
             "options": {"queue": "maintenance", "expires": 5},
-        }
+        },
+        "v2-usage-report-delivery": {
+            "task": "v2.dispatch_usage_reports",
+            "schedule": 5.0,
+            "options": {"queue": "notifications", "expires": 10},
+        },
     },
 )
 
@@ -49,3 +54,10 @@ def _check_sandbox_on_ready(sender=None, **_kwargs) -> None:
             check_health()
     except Exception:
         pass
+
+
+@celery.task(name="v2.dispatch_usage_reports", acks_late=False, soft_time_limit=90, time_limit=120)
+def dispatch_usage_reports() -> None:
+    from ..usage_reports.delivery import dispatch_usage_reports as dispatch
+
+    dispatch()

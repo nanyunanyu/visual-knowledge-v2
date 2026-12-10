@@ -1,9 +1,13 @@
 """Production alert and email notification endpoints."""
 from fastapi import APIRouter
 
-from ..alerts import email as email_svc
+from ..notifications import smtp as email_svc
 from ..alerts import service as alert_svc
+from ..billing.catalog import BillingModelsInput, billing_models
+from ..billing.settings import BillingSettingsInput, billing_settings, save_billing_settings
 from ..errors import BusinessError
+from ..usage_reports.service import enqueue_manual_report
+from ..usage_reports.settings import UsageReportSettingsInput, report_settings, save_report_settings
 
 router = APIRouter(prefix="/api/v1")
 
@@ -34,3 +38,33 @@ def test_alert_email_settings():
         return email_svc.send_test_email()
     except Exception as exc:
         raise BusinessError(502, f"SMTP 测试邮件发送失败：{exc}") from exc
+
+
+@router.get("/alerts/billing-settings")
+def get_billing_settings():
+    return billing_settings()
+
+
+@router.put("/alerts/billing-settings")
+def put_billing_settings(payload: BillingSettingsInput):
+    return save_billing_settings(payload)
+
+
+@router.post("/alerts/billing-models")
+def get_billing_models(payload: BillingModelsInput):
+    return billing_models(payload)
+
+
+@router.get("/alerts/usage-reports/settings")
+def get_usage_report_settings():
+    return report_settings()
+
+
+@router.put("/alerts/usage-reports/settings")
+def put_usage_report_settings(payload: UsageReportSettingsInput):
+    return save_report_settings(payload)
+
+
+@router.post("/alerts/usage-reports/send", status_code=202)
+def send_usage_report():
+    return enqueue_manual_report()

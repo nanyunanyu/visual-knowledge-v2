@@ -21,7 +21,7 @@ const emit = defineEmits<{
   "update:pageSize": [val: number];
 }>();
 
-const jumpInput = ref("");
+const jumpInput = ref<string | number>("");
 
 const totalPages = computed(() => Math.max(1, Math.ceil(props.total / Math.max(1, props.pageSize))));
 
@@ -64,7 +64,7 @@ function onPageSizeChange(ev: Event) {
 }
 
 function commitJump() {
-  const parsed = Number.parseInt(jumpInput.value.trim(), 10);
+  const parsed = Number.parseInt(String(jumpInput.value).trim(), 10);
   jumpInput.value = "";
   if (!Number.isFinite(parsed)) return;
   goTo(parsed);

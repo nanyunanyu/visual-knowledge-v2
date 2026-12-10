@@ -11,15 +11,31 @@ const props = defineProps<{ qualityOnly?: boolean }>();
 const route = useRoute();
 const router = useRouter();
 
-const siteId = ref(String(route.query.site_id || ""));
-const deliveryBatchId = ref(String(route.query.delivery_batch_id || ""));
-const discipline = ref(String(route.query.discipline || ""));
-const subfield = ref(String(route.query.subfield || ""));
-const aiState = ref(String(route.query.ai_stage_state || ""));
-const auditStatus = ref(String(route.query.audit_status || ""));
-const q = ref(String(route.query.q || ""));
-const page = ref(1);
-const pageSize = ref(48);
+function queryFilter(key: string) {
+  return computed({
+    get: () => String(route.query[key] || ""),
+    set: (value: string) => {
+      void router.replace({ query: { ...route.query, [key]: value || undefined, page: undefined } });
+    },
+  });
+}
+
+function positiveQueryInteger(key: string, fallback: number, max = Number.MAX_SAFE_INTEGER) {
+  const raw = route.query[key];
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 && value <= max ? value : fallback;
+}
+
+const siteId = queryFilter("site_id");
+const deliveryBatchId = queryFilter("delivery_batch_id");
+const discipline = queryFilter("discipline");
+const subfield = queryFilter("subfield");
+const aiState = queryFilter("ai_stage_state");
+const auditStatus = queryFilter("audit_status");
+const q = queryFilter("q");
+const page = computed(() => positiveQueryInteger("page", 1));
+const pageSize = computed(() => positiveQueryInteger("page_size", 48, 200));
 
 const data = ref<Data>({ items: [], total: 0 });
 const sites = ref<Data[]>([]);
@@ -33,6 +49,7 @@ const assignOpen = ref(false);
 const targetBatchId = ref("");
 
 let pollTimer: number | undefined;
+let loadVersion = 0;
 const basePath = computed(() => (props.qualityOnly ? "/quality" : "/review"));
 
 const allSubfields = computed(() => {
@@ -76,7 +93,18 @@ function filterQueryObj() {
   return out;
 }
 
+function listQueryObj() {
+  return { ...filterQueryObj(), page: String(page.value), page_size: String(pageSize.value) };
+}
+
+const listScrollKey = computed(() => {
+  const params = new URLSearchParams(listQueryObj());
+  params.sort();
+  return `vk-v2:asset-list-scroll:${basePath.value}?${params}`;
+});
+
 async function load(background = false) {
+  const version = ++loadVersion;
   if (!background) loading.value = true;
   try {
     const params = new URLSearchParams({
@@ -85,12 +113,18 @@ async function load(background = false) {
       offset: String((page.value - 1) * pageSize.value),
     });
     const [res, jobsRes] = await Promise.all([api<Data>(`/assets?${params}`), api<{ items: Data[] }>("/assets/ai/jobs")]);
+    if (version !== loadVersion) return;
+    const lastPage = Math.max(1, Math.ceil(res.total / pageSize.value));
+    if (page.value > lastPage) {
+      onPageChange(lastPage);
+      return;
+    }
     data.value = res;
     aiJobs.value = jobsRes.items || [];
   } catch (e) {
-    if (!background) toast.error((e as Error).message);
+    if (version === loadVersion && !background) toast.error((e as Error).message);
   } finally {
-    loading.value = false;
+    if (version === loadVersion) loading.value = false;
   }
 }
 
@@ -159,20 +193,19 @@ async function assignToBatch() {
 }
 
 function onPageChange(nextPage: number) {
-  page.value = nextPage;
-  void load();
+  void router.replace({ query: { ...route.query, page: String(nextPage) } });
 }
 
 function onPageSizeChange(nextSize: number) {
-  pageSize.value = nextSize;
-  page.value = 1;
-  void load();
+  void router.replace({ query: { ...route.query, page: undefined, page_size: String(nextSize) } });
 }
 
-watch([siteId, deliveryBatchId, discipline, subfield, aiState, auditStatus, q], () => {
-  page.value = 1;
-  void load();
-});
+watch(
+  [siteId, deliveryBatchId, discipline, subfield, aiState, auditStatus, q, page, pageSize, () => props.qualityOnly],
+  () => {
+    if (route.path === basePath.value) void load();
+  },
+);
 
 onMounted(async () => {
   await loadMeta();
@@ -182,6 +215,7 @@ onMounted(async () => {
   }, 3000);
 });
 onUnmounted(() => {
+  loadVersion += 1;
   if (pollTimer !== undefined) window.clearInterval(pollTimer);
 });
 </script>
@@ -269,6 +303,8 @@ onUnmounted(() => {
 
     <!-- Assets Table -->
     <DataTableContainer
+      :scroll-key="listScrollKey"
+      :loading="loading"
       :total="data.total || 0"
       :page="page"
       :page-size="pageSize"
@@ -296,7 +332,7 @@ onUnmounted(() => {
             v-for="row in data.items || []"
             :key="row.id"
             class="cursor-pointer hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
-            @click="router.push({ path: `${basePath}/${row.id}`, query: filterQueryObj() })"
+            @click="router.push({ path: `${basePath}/${row.id}`, query: listQueryObj() })"
           >
             <td class="px-3 py-2 text-center" @click.stop>
               <input type="checkbox" :checked="selectedIds.has(row.id)" @change="toggleOne(row.id, ($event.target as HTMLInputElement).checked)" />

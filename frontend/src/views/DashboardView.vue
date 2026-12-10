@@ -15,10 +15,6 @@ const groupedMatrix = computed(() => {
   }
   return groups;
 });
-const showResolvedAlerts = ref(false);
-const visibleAlerts = computed(() => (dash.value?.alerts || []).filter((alert: Data) => showResolvedAlerts.value || alert.status !== "resolved"));
-const resolvedAlerts = computed(() => (dash.value?.alerts || []).filter((alert: Data) => alert.status === "resolved").length);
-const pendingAlerts = computed(() => (dash.value?.alerts || []).filter((alert: Data) => alert.status !== "resolved").length);
 
 async function load() {
   loading.value = true;
@@ -45,15 +41,6 @@ function stageLabel(stage: string) {
   return labels[stage] || stage;
 }
 
-async function acknowledgeAlert(id: number) {
-  try {
-    await api(`/alerts/${id}/acknowledge`, { method: "POST" });
-    await load();
-  } catch (e) {
-    console.error(e);
-  }
-}
-
 onMounted(() => void load());
 </script>
 
@@ -65,6 +52,7 @@ onMounted(() => void load());
         <p class="mt-0.5 text-sm text-slate-500 dark:text-slate-400">以站点完结度与 30 学科缺口为核心的生产监控面板</p>
       </div>
       <div class="flex items-center gap-2">
+        <button type="button" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800" @click="router.push('/alerts')">生产预警</button>
         <button
           type="button"
           class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
@@ -145,31 +133,6 @@ onMounted(() => void load());
         </div>
       </div>
       <p v-if="dash.unknown_cost_calls" class="mt-4 border-t border-slate-100 pt-3 text-xs text-amber-600 dark:border-slate-800 dark:text-amber-400">{{ Number(dash.unknown_cost_calls).toLocaleString() }} 次历史调用缺少用量或费率；预估费用仅包含可计价请求。</p>
-    </section>
-
-    <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-      <div class="mb-3 flex items-center justify-between">
-        <h2 class="text-sm font-semibold">生产预警</h2>
-        <div class="flex items-center gap-3">
-          <button v-if="resolvedAlerts" type="button" class="text-xs text-slate-400 hover:text-slate-600" @click="showResolvedAlerts = !showResolvedAlerts">{{ showResolvedAlerts ? '收起已恢复' : '查看已恢复（' + resolvedAlerts + '）' }}</button>
-          <span class="text-xs text-slate-500">{{ pendingAlerts }} 条待处理</span>
-        </div>
-      </div>
-      <div v-if="!visibleAlerts.length" class="py-5 text-center text-sm text-slate-400">当前无待处理预警</div>
-      <div v-else class="space-y-2">
-        <div v-for="alert in visibleAlerts" :key="alert.id" class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-100 px-3 py-2.5 dark:border-slate-800">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2 text-sm font-medium">
-              <span :class="alert.status === 'resolved' ? 'text-emerald-600 dark:text-emerald-400' : alert.severity === 'critical' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'">{{ alert.status === 'resolved' ? '已恢复' : alert.severity === 'critical' ? '严重' : '提醒' }}</span>
-              <span>{{ alert.title }}</span>
-            </div>
-            <p class="mt-0.5 text-xs text-slate-500">{{ alert.detail }}</p>
-          </div>
-          <button v-if="alert.status === 'active'" type="button" class="rounded border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" @click="acknowledgeAlert(alert.id)">确认处理</button>
-          <span v-else-if="alert.status === 'acknowledged'" class="text-xs text-slate-400">已确认</span>
-          <span v-else class="text-xs text-emerald-600 dark:text-emerald-400">{{ fmtDate(alert.resolved_at) }}</span>
-        </div>
-      </div>
     </section>
 
     <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">

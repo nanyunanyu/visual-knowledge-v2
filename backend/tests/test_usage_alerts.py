@@ -6,14 +6,8 @@ from sqlalchemy import select
 
 from app.db import db_session, utcnow
 from app.db.models import AppSetting, Asset, CollectionRun, ModelUsage, Site, SystemAlert
-from app.usage import (
-    BillingSettingsInput,
-    ModelRate,
-    evaluate_alerts,
-    record_model_request,
-    save_billing_settings,
-    usage_context,
-)
+from app.alerts.service import evaluate_alerts
+from app.usage import BillingSettingsInput, ModelRate, record_model_request, save_billing_settings, usage_context
 
 
 def test_request_usage_saves_pricing_snapshot(isolated_env):

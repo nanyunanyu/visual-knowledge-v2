@@ -3,6 +3,7 @@ import { onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import {
   Activity,
+  BellRing,
   Archive,
   CheckSquare,
   Compass,
@@ -88,6 +89,7 @@ const navItems = [
   { path: "/discovery", label: "探索与导入", icon: Compass },
   { path: "/review", label: "图文审核", icon: CheckSquare },
   { path: "/quality", label: "质量门禁", icon: ShieldAlert },
+  { path: "/alerts", label: "生产预警", icon: BellRing },
   { path: "/deliveries", label: "交付打包", icon: Archive },
 ];
 </script>

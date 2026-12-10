@@ -13,7 +13,9 @@ from .. import config
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob, Job, JobOutbox, Site, SiteScope
 from ..errors import BusinessError
-from ..usage import evaluate_alerts, usage_context
+from ..alerts.email import dispatch_email_events
+from ..alerts.service import evaluate_alerts
+from ..usage import usage_context
 from . import repository
 
 logger = logging.getLogger(__name__)
@@ -270,6 +272,10 @@ def maintain(dispatch_fn: Callable[[str, str], None]) -> None:
         evaluate_alerts()
     except Exception:
         logger.exception("Could not evaluate production alerts")
+    try:
+        dispatch_email_events()
+    except Exception:
+        logger.exception("Could not dispatch production alert emails")
 
 
 def wait_for_job(job_id: str, timeout: int = 180) -> Any:

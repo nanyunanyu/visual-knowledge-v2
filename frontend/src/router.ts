@@ -7,6 +7,7 @@ import ReviewView from "./views/ReviewView.vue";
 import AssetDetailView from "./views/AssetDetailView.vue";
 import DeliveriesView from "./views/DeliveriesView.vue";
 import SettingsView from "./views/SettingsView.vue";
+import AlertsView from "./views/AlertsView.vue";
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -20,6 +21,7 @@ export const router = createRouter({
     { path: "/quality", component: ReviewView, props: { qualityOnly: true }, meta: { title: "质量门禁" } },
     { path: "/quality/:id", component: AssetDetailView, props: { qualityOnly: true }, meta: { title: "质量门禁确认" } },
     { path: "/deliveries", component: DeliveriesView, meta: { title: "交付打包" } },
+    { path: "/alerts", component: AlertsView, meta: { title: "生产预警" } },
     { path: "/settings", component: SettingsView, meta: { title: "系统设置" } },
   ],
 });

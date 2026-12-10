@@ -13,7 +13,7 @@ from ..collection import sandbox_client
 from ..db import db_session
 from ..db.models import Asset, AssetAnnotation, CollectionRun, ModelUsage, Site
 from ..discovery import service as discovery_svc
-from ..usage import acknowledge_alert, billing_settings, budget_periods, list_alerts
+from ..usage import billing_settings, budget_periods
 
 router = APIRouter()
 
@@ -184,13 +184,7 @@ def dashboard() -> dict[str, Any]:
             }
             for row, site_name in recent_model_usage
         ],
-        "alerts": list_alerts(limit=100),
     }
-
-
-@router.post("/api/v1/alerts/{alert_id}/acknowledge")
-def acknowledge_production_alert(alert_id: int):
-    return acknowledge_alert(alert_id)
 
 
 @router.get("/api/v1/meta")

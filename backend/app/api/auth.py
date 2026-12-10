@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/api/v1/auth")
 COOKIE_NAME = "vk_v2_session"
-SESSION_SECONDS = 12 * 60 * 60
+SESSION_SECONDS = 14 * 24 * 60 * 60
 
 
 class LoginInput(BaseModel):

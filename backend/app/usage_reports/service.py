@@ -28,16 +28,21 @@ def _cost_label(period: dict[str, Any], currency: str) -> str:
 
 def _create_delivery(db: Session, *, kind: str, key: str, scheduled_for: datetime, now: datetime) -> UsageReportDelivery:
     snapshot = summarize_usage(db, as_of=now)
+    selected = read_settings(db)["selected_periods"]
     currency = billing_settings()["currency"]
     snapshot["billing_currency"] = currency
+    snapshot["selected_periods"] = selected
     local = now.astimezone(ZoneInfo("Asia/Shanghai"))
-    lines = [f"统计截止时间：{local:%Y-%m-%d %H:%M:%S}（北京时间）",
-             "当天范围：北京时间零点至统计截止时间；累计范围：数据库全部历史调用。",
-             f"当天消耗 token：{snapshot['today']['tokens']:,}",
-             f"累计消耗 token：{snapshot['total']['tokens']:,}",
-             f"当天费用：{_cost_label(snapshot['today'], currency)}",
-             f"累计费用：{_cost_label(snapshot['total'], currency)}"]
-    for period, label in (("today", "当天"), ("total", "累计")):
+    labels = {"today": "当天", "month": "本月", "total": "累计"}
+    lines = [f"统计截止时间：{local:%Y-%m-%d %H:%M:%S}（北京时间）"]
+    lines.append("统计范围：" + "、".join(labels[period] for period in selected) + "。")
+    for period in selected:
+        label = labels[period]
+        values = snapshot[period]
+        lines.append(f"{label}消耗 token：{values['tokens']:,}")
+        lines.append(f"{label}费用：{_cost_label(values, currency)}")
+    for period in selected:
+        label = labels[period]
         values = snapshot[period]
         if values["unknown_usage_calls"]:
             lines.append(f"{label}另有 {values['unknown_usage_calls']} 次调用用量未知，token 统计不完整。")

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import pytest
+from decimal import Decimal
 from pydantic import ValidationError
 
 from app import config
 from app.billing import pricing
 from app.billing.catalog import BillingModelsInput, billing_models
 from app.billing.settings import BillingSettingsInput, ModelRate
+from app.billing.usage import calculate_cost, normalize_usage
 from app.llm import client
 
 
@@ -25,6 +27,7 @@ def test_saved_connection_catalog_deduplicates_and_uses_exact_reference_prices(m
     assert result["provider"] == "https://relay.example/v1"
     assert [item["model"] for item in result["models"]] == ["known", "other/known", "unknown"]
     assert result["models"][0]["input_price_per_million"] == 2
+    assert result["models"][0]["cache_read_price_per_million"] is None
     assert result["models"][0]["reference_price"] is True
     assert result["models"][1]["input_price_per_million"] is None
     assert result["models"][1]["price_error"]
@@ -84,9 +87,22 @@ def test_model_identity_and_currency_validation():
     assert normalized.provider == "https://api.example/v1"
     assert normalized.model == "model"
     assert normalized.price_source == "manual"
+    assert normalized.cache_read_price_per_million is None
     with pytest.raises(ValidationError):
         ModelRate(**{**rate, "model": " "})
     with pytest.raises(ValidationError):
         BillingSettingsInput(currency="CNY", rates=[normalized])
     with pytest.raises(ValidationError):
         BillingSettingsInput(rates=[normalized, ModelRate(**{**rate, "provider": "https://api.example/v1/models"})])
+
+
+@pytest.mark.parametrize(("usage", "input_tokens", "cache_tokens"), [
+    ({"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 40}}, 100, 40),
+    ({"input_tokens": 60, "output_tokens": 20, "cache_read_input_tokens": 40}, 100, 40),
+])
+def test_usage_normalization_and_cache_price(usage, input_tokens, cache_tokens):
+    normalized = normalize_usage(usage)
+    assert normalized is not None
+    assert (normalized.input_tokens, normalized.cache_read_tokens) == (input_tokens, cache_tokens)
+    cost = calculate_cost(normalized, input_price=Decimal("2"), output_price=Decimal("4"), cache_read_price=Decimal("0.5"))
+    assert cost == Decimal("0.00022")

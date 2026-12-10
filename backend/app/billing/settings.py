@@ -18,6 +18,7 @@ class ModelRate(BaseModel):
     model: str = Field(min_length=1, max_length=200)
     input_price_per_million: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
     output_price_per_million: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+    cache_read_price_per_million: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     currency: str = Field(default="USD", min_length=3, max_length=3)
 
     price_source: str = Field(default="manual", max_length=100)

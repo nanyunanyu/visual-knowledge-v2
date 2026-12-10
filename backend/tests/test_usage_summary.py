@@ -39,3 +39,13 @@ def test_empty_summary_and_default_periods(isolated_env):
     assert summary["today"]["tokens"] == 0
     assert summary["total"]["calls"] == 0
     assert summary["total"]["costs"] == {}
+
+
+def test_cache_tokens_are_included_once_in_total_usage(isolated_env):
+    now = datetime.now(timezone.utc)
+    with db_session() as db:
+        db.add(ModelUsage(model="cached", input_tokens=100, cache_read_tokens=60, output_tokens=20,
+                          usage_known=True, cost=1, currency="USD", status="succeeded", created_at=now - timedelta(seconds=1)))
+    with db_session() as db:
+        summary = summarize_usage(db, as_of=now)
+    assert summary["today"]["tokens"] == 120

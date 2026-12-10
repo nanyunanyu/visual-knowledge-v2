@@ -7,6 +7,7 @@ export interface ModelRate {
   model: string;
   input_price_per_million: number;
   output_price_per_million: number;
+  cache_read_price_per_million: number | null;
   currency: string;
   price_source: string;
   price_fetched_at: string | null;
@@ -27,6 +28,7 @@ export interface BillingCatalog { provider: string; models: ModelCandidate[] }
 export interface UsageReportSettings {
   enabled: boolean;
   interval_minutes: number;
+  selected_periods: ("today" | "month" | "total")[];
   next_run_at: string | null;
   smtp_ready: boolean;
   last_sent_at: string | null;
@@ -43,5 +45,5 @@ export const getBillingSettings = () => api<BillingSettings>("/alerts/billing-se
 export const saveBillingSettings = (value: BillingSettings) => api<BillingSettings>("/alerts/billing-settings", json("PUT", value));
 export const fetchBillingModels = (kind: ProfileKind) => api<BillingCatalog>("/alerts/billing-models", json("POST", { kind }));
 export const getUsageReportSettings = () => api<UsageReportSettings>("/alerts/usage-reports/settings");
-export const saveUsageReportSettings = (value: { enabled: boolean; interval_minutes: number }) => api<UsageReportSettings>("/alerts/usage-reports/settings", json("PUT", value));
+export const saveUsageReportSettings = (value: { enabled: boolean; interval_minutes: number; selected_periods: UsageReportSettings["selected_periods"]; next_run_at: string | null }) => api<UsageReportSettings>("/alerts/usage-reports/settings", json("PUT", value));
 export const sendUsageReport = () => api<{ id: number; status: string }>("/alerts/usage-reports/send", { method: "POST" });

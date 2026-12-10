@@ -4,14 +4,14 @@ import { toast } from "../../api";
 import { getBillingSettings, saveBillingSettings, type BillingSettings, type ModelRate, type BillingCatalog } from "../../api/alerts";
 import BillingModelPicker from "./BillingModelPicker.vue";
 
-type RateDraft = Omit<ModelRate, "input_price_per_million" | "output_price_per_million"> & { input_price_per_million: number | null | ""; output_price_per_million: number | null | "" };
+type RateDraft = Omit<ModelRate, "input_price_per_million" | "output_price_per_million" | "cache_read_price_per_million"> & { input_price_per_million: number | null | ""; output_price_per_million: number | null | ""; cache_read_price_per_million: number | null | "" };
 type BillingDraft = Omit<BillingSettings, "rates" | "daily_budget" | "monthly_budget"> & { rates: RateDraft[]; daily_budget: number | null | ""; monthly_budget: number | null | "" };
 const form = ref<BillingDraft>({ currency: "USD", daily_budget: null, monthly_budget: null, rates: [] });
 const loading = ref(true);
 const loadFailed = ref(false);
 const saving = ref(false);
 function manual(rate: RateDraft) { rate.price_source = "manual"; rate.price_fetched_at = null; rate.reference_price = false; }
-function newRate(): RateDraft { return { provider: "", model: "", input_price_per_million: null, output_price_per_million: null, currency: form.value.currency, price_source: "manual", price_fetched_at: null, reference_price: false }; }
+function newRate(): RateDraft { return { provider: "", model: "", input_price_per_million: null, output_price_per_million: null, cache_read_price_per_million: null, currency: form.value.currency, price_source: "manual", price_fetched_at: null, reference_price: false }; }
 function rateKey(provider: string, model: string) {
   try {
     const url = new URL(provider.trim());
@@ -48,13 +48,13 @@ async function load() {
 async function save() {
   const currency = form.value.currency.trim().toUpperCase();
   if (!/^[A-Z]{3}$/.test(currency)) { toast.error("币种请输入三个英文字母，如 USD"); return; }
-  if (form.value.rates.some((rate) => !rate.provider.trim() || !rate.model.trim() || typeof rate.input_price_per_million !== "number" || typeof rate.output_price_per_million !== "number" || !Number.isFinite(rate.input_price_per_million) || !Number.isFinite(rate.output_price_per_million) || rate.input_price_per_million < 0 || rate.output_price_per_million < 0)) {
+  if (form.value.rates.some((rate) => !rate.provider.trim() || !rate.model.trim() || typeof rate.input_price_per_million !== "number" || typeof rate.output_price_per_million !== "number" || !Number.isFinite(rate.input_price_per_million) || !Number.isFinite(rate.output_price_per_million) || rate.input_price_per_million < 0 || rate.output_price_per_million < 0 || (rate.cache_read_price_per_million !== null && rate.cache_read_price_per_million !== "" && (typeof rate.cache_read_price_per_million !== "number" || !Number.isFinite(rate.cache_read_price_per_million) || rate.cache_read_price_per_million < 0)))) {
     toast.error("请补齐所有模型的服务商地址、模型 ID 和有效的输入／输出单价；未知单价不能按零保存。"); return;
   }
   saving.value = true;
   try {
     const payload: BillingSettings = { currency, daily_budget: form.value.daily_budget === "" ? null : form.value.daily_budget, monthly_budget: form.value.monthly_budget === "" ? null : form.value.monthly_budget,
-      rates: form.value.rates.map((rate) => ({ ...rate, currency, model: rate.model.trim(), input_price_per_million: Number(rate.input_price_per_million), output_price_per_million: Number(rate.output_price_per_million) })) };
+      rates: form.value.rates.map((rate) => ({ ...rate, currency, model: rate.model.trim(), input_price_per_million: Number(rate.input_price_per_million), output_price_per_million: Number(rate.output_price_per_million), cache_read_price_per_million: rate.cache_read_price_per_million === "" ? null : rate.cache_read_price_per_million })) };
     form.value = await saveBillingSettings(payload);
     toast.success("费用与预算配置已保存");
   } catch (error) { toast.error((error as Error).message); }
@@ -70,7 +70,7 @@ onMounted(load);
 <template>
   <section class="space-y-4 rounded-xl border border-slate-200 bg-white p-5 text-xs dark:border-slate-800 dark:bg-slate-900">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div><h2 class="text-sm font-semibold">Token 费率与预算预警</h2><p class="mt-1 text-slate-500">按服务商 API 地址和模型 ID 匹配，输入／输出单价均按每百万 token 计算。</p></div>
+      <div><h2 class="text-sm font-semibold">Token 费率与预算预警</h2><p class="mt-1 text-slate-500">按服务商 API 地址和模型 ID 匹配，输入／输出／缓存读取单价均按每百万 token 计算；缓存读取价留空时沿用输入价。</p></div>
       <button type="button" :disabled="loading || loadFailed || saving" class="rounded-lg bg-slate-900 px-3 py-1.5 text-white disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950" @click="save">{{ saving ? '保存中…' : '保存配置' }}</button>
     </div>
     <p v-if="loading" class="text-slate-400">加载配置中…</p>
@@ -86,10 +86,11 @@ onMounted(load);
       <p v-if="!form.rates.length" class="rounded-lg border border-dashed border-slate-200 p-4 text-center text-slate-400 dark:border-slate-700">尚未配置费率，模型请求仍会记录 token 用量。</p>
       <div v-for="(rate, index) in form.rates" :key="index" class="space-y-2 rounded-lg border border-slate-100 p-3 dark:border-slate-800">
         <div class="grid gap-2 md:grid-cols-12">
-          <label class="space-y-1 md:col-span-4">服务商 API 地址<input v-model="rate.provider" placeholder="https://api.example.com/v1" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
-          <label class="space-y-1 md:col-span-3">模型 ID<input v-model="rate.model" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
+          <label class="space-y-1 md:col-span-3">服务商 API 地址<input v-model="rate.provider" placeholder="https://api.example.com/v1" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
+          <label class="space-y-1 md:col-span-2">模型 ID<input v-model="rate.model" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
           <label class="space-y-1 md:col-span-2">输入价／百万 token<input v-model.number="rate.input_price_per_million" type="number" min="0" max="1000000" step="any" placeholder="待填写" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
           <label class="space-y-1 md:col-span-2">输出价／百万 token<input v-model.number="rate.output_price_per_million" type="number" min="0" max="1000000" step="any" placeholder="待填写" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
+          <label class="space-y-1 md:col-span-2">缓存读取价／百万 token<input v-model.number="rate.cache_read_price_per_million" type="number" min="0" max="1000000" step="any" placeholder="沿用输入价" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
           <button type="button" class="self-end rounded border border-rose-200 px-2 py-2 text-rose-600 md:col-span-1 dark:border-rose-900" @click="form.rates.splice(index, 1)">删除</button>
         </div>
         <p class="text-slate-500">{{ rate.price_source === 'manual' ? '手动配置' : rate.price_source }}{{ rate.reference_price ? ' · 公开参考价，实际收费以服务商为准' : '' }}<span v-if="rate.price_fetched_at"> · {{ new Date(rate.price_fetched_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}（北京时间）</span></p>

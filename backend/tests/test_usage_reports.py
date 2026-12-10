@@ -13,6 +13,16 @@ from app.notifications import smtp
 from app.usage_reports import delivery, service, settings
 
 
+def test_usage_report_settings_validate_periods_and_aware_time():
+    payload = settings.UsageReportSettingsInput(enabled=True, selected_periods=["month"],
+        next_run_at=datetime(2026, 12, 10, 3, tzinfo=timezone.utc))
+    assert payload.selected_periods == ["month"]
+    with pytest.raises(ValueError):
+        settings.UsageReportSettingsInput(selected_periods=["today", "today"])
+    with pytest.raises(ValueError):
+        settings.UsageReportSettingsInput(next_run_at=datetime(2026, 12, 10, 3))
+
+
 @pytest.fixture
 def report_env(isolated_env, monkeypatch):
     clock = [datetime(2026, 12, 10, 1, tzinfo=timezone.utc)]
@@ -33,6 +43,7 @@ def test_wait_first_interval_reconfigure_disable_and_restart_catchup(report_env)
     assert settings.report_settings()["enabled"] is False
     saved = settings.save_report_settings(settings.UsageReportSettingsInput(enabled=True, interval_minutes=60))
     assert saved["next_run_at"] == (clock[0] + timedelta(hours=1)).isoformat()
+    assert saved["selected_periods"] == ["today", "total"]
     service.enqueue_due_report()
     assert events() == []
     clock[0] += timedelta(hours=1)
@@ -87,6 +98,7 @@ def test_snapshot_and_retry_do_not_depend_on_alert_email_switch(report_env, monk
     assert sent[0]["recipients"] == ["ops@example.com"]
     assert "当天消耗 token：150" in row.body
     assert "累计消耗 token：170" in row.body
+    assert "本月消耗 token" not in row.body
     assert "CNY" in row.body and "USD" in row.body
     assert "统计不完整" in row.body and "缺少用量或费率" in row.body
     assert "999" not in row.body
@@ -113,6 +125,24 @@ def test_retry_stops_after_five_attempts_and_redacts_transport_error(report_env,
     assert events()[0].status == "failed"
     assert events()[0].attempts == 5
     assert settings.report_settings()["last_status"] == "failed"
+
+
+def test_selected_report_periods_and_custom_next_time(report_env):
+    clock = report_env
+    custom = clock[0] + timedelta(hours=3)
+    saved = settings.save_report_settings(settings.UsageReportSettingsInput(
+        enabled=True, interval_minutes=60, selected_periods=["month"], next_run_at=custom,
+    ))
+    assert datetime.fromisoformat(saved["next_run_at"]) == custom
+    with db_session() as db:
+        db.add(ModelUsage(model="m", input_tokens=10, output_tokens=5, usage_known=True,
+                          cost=1, currency="USD", status="succeeded", created_at=clock[0] - timedelta(minutes=1)))
+    service.enqueue_manual_report()
+    row = events()[-1]
+    assert "统计范围：本月。" in row.body
+    assert "本月消耗 token：15" in row.body
+    assert "当天消耗 token" not in row.body
+    assert "累计费用" not in row.body
 
 
 def test_unexpired_lease_is_not_stolen_and_expired_lease_recovers(report_env, monkeypatch):

@@ -22,6 +22,7 @@ def billing_models(payload: BillingModelsInput) -> dict:
     for model in models:
         quote = pricing.provider_quote(provider, model)
         item = {"model": model["id"], "input_price_per_million": None, "output_price_per_million": None,
+                "cache_read_price_per_million": None,
                 "currency": "USD", "price_source": "manual", "price_fetched_at": None,
                 "reference_price": False, "price_error": ""}
         if quote:

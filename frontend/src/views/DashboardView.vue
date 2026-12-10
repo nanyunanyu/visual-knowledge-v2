@@ -15,6 +15,9 @@ const groupedMatrix = computed(() => {
   }
   return groups;
 });
+const showResolvedAlerts = ref(false);
+const visibleAlerts = computed(() => (dash.value?.alerts || []).filter((alert: Data) => showResolvedAlerts.value || alert.status !== "resolved"));
+const resolvedAlerts = computed(() => (dash.value?.alerts || []).filter((alert: Data) => alert.status === "resolved").length);
 const pendingAlerts = computed(() => (dash.value?.alerts || []).filter((alert: Data) => alert.status !== "resolved").length);
 
 async function load() {
@@ -28,6 +31,10 @@ async function load() {
 
 function money(value: unknown, currency = String(dash.value?.model_currency || "USD")) {
   return `${Number(value || 0).toFixed(4)} ${currency}`;
+}
+
+function compactNumber(value: unknown) {
+  return new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 2 }).format(Number(value || 0));
 }
 
 function stageLabel(stage: string) {
@@ -75,7 +82,7 @@ onMounted(() => void load());
       </div>
     </div>
 
-    <div v-if="dash" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <div v-if="dash" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
       <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <div class="text-xs font-medium text-slate-500">已登记站点 / 已采尽</div>
         <div class="mt-2 flex items-baseline gap-2 tabular-nums">
@@ -108,30 +115,49 @@ onMounted(() => void load());
         </div>
       </div>
 
-      <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-        <div class="text-xs font-medium text-slate-500">AI 模型调用与消耗</div>
-        <div class="mt-2 flex items-baseline gap-2 tabular-nums">
-          <span class="text-2xl font-bold">{{ money(dash.model_cost_today) }}</span>
-          <span class="text-xs text-slate-500">今日预估费用</span>
+    </div>
+
+    <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-sm font-semibold">AI 模型调用与消耗</h2>
+        <button type="button" class="text-xs text-slate-500 hover:text-sky-600" @click="router.push('/settings')">费率与预算设置 →</button>
+      </div>
+      <div class="mt-4 grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
+        <div class="min-w-0">
+          <div class="text-xs text-slate-500">今日预估费用 <span class="ml-1 text-slate-400">{{ dash.model_currency }}</span></div>
+          <div class="mt-2 break-all text-3xl font-semibold tracking-tight tabular-nums">{{ Number(dash.model_cost_today || 0).toFixed(4) }}</div>
+          <p class="mt-2 text-xs text-slate-400">{{ dash.daily_budget ? '每日预算 ' + money(dash.daily_budget) : '未设置每日预算' }}</p>
         </div>
-        <div class="mt-1 text-xs text-slate-500 tabular-nums">
-          本月 {{ money(dash.model_cost_month) }} · {{ Number(dash.model_tokens || 0).toLocaleString() }} tokens · {{ dash.model_calls }} 次调用
+        <div class="min-w-0">
+          <div class="text-xs text-slate-500">本月预估费用 <span class="ml-1 text-slate-400">{{ dash.model_currency }}</span></div>
+          <div class="mt-2 break-all text-3xl font-semibold tracking-tight tabular-nums">{{ Number(dash.model_cost_month || 0).toFixed(4) }}</div>
+          <p class="mt-2 text-xs text-slate-400">{{ dash.monthly_budget ? '每月预算 ' + money(dash.monthly_budget) : '未设置每月预算' }}</p>
         </div>
-        <div v-if="dash.daily_budget || dash.monthly_budget" class="mt-2 space-y-1 text-[11px] text-slate-500">
-          <div v-if="dash.daily_budget">今日预算 {{ money(dash.model_cost_today) }} / {{ money(dash.daily_budget) }}</div>
-          <div v-if="dash.monthly_budget">本月预算 {{ money(dash.model_cost_month) }} / {{ money(dash.monthly_budget) }}</div>
+        <div class="min-w-0">
+          <div class="text-xs text-slate-500">今日 Token</div>
+          <div class="mt-2 text-3xl font-semibold tracking-tight tabular-nums" :title="Number(dash.model_tokens_today || 0).toLocaleString()">{{ compactNumber(dash.model_tokens_today) }}</div>
+          <p class="mt-2 text-xs text-slate-400">本月 {{ compactNumber(dash.model_tokens_month) }} · 累计 {{ compactNumber(dash.model_tokens) }}</p>
+        </div>
+        <div class="min-w-0">
+          <div class="text-xs text-slate-500">今日调用 <span class="ml-1 text-slate-400">次</span></div>
+          <div class="mt-2 text-3xl font-semibold tracking-tight tabular-nums">{{ Number(dash.model_calls_today || 0).toLocaleString() }}</div>
+          <p class="mt-2 text-xs text-slate-400">本月 {{ Number(dash.model_calls_month || 0).toLocaleString() }} · 累计 {{ Number(dash.model_calls || 0).toLocaleString() }}</p>
         </div>
       </div>
-    </div>
+      <p v-if="dash.unknown_cost_calls" class="mt-4 border-t border-slate-100 pt-3 text-xs text-amber-600 dark:border-slate-800 dark:text-amber-400">{{ Number(dash.unknown_cost_calls).toLocaleString() }} 次历史调用缺少用量或费率；预估费用仅包含可计价请求。</p>
+    </section>
 
     <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
       <div class="mb-3 flex items-center justify-between">
         <h2 class="text-sm font-semibold">生产预警</h2>
-        <span class="text-xs text-slate-500">{{ pendingAlerts }} 条待处理</span>
+        <div class="flex items-center gap-3">
+          <button v-if="resolvedAlerts" type="button" class="text-xs text-slate-400 hover:text-slate-600" @click="showResolvedAlerts = !showResolvedAlerts">{{ showResolvedAlerts ? '收起已恢复' : '查看已恢复（' + resolvedAlerts + '）' }}</button>
+          <span class="text-xs text-slate-500">{{ pendingAlerts }} 条待处理</span>
+        </div>
       </div>
-      <div v-if="!dash.alerts?.length" class="py-5 text-center text-sm text-slate-400">暂无预警</div>
+      <div v-if="!visibleAlerts.length" class="py-5 text-center text-sm text-slate-400">当前无待处理预警</div>
       <div v-else class="space-y-2">
-        <div v-for="alert in dash.alerts" :key="alert.id" class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-100 px-3 py-2.5 dark:border-slate-800">
+        <div v-for="alert in visibleAlerts" :key="alert.id" class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-100 px-3 py-2.5 dark:border-slate-800">
           <div class="min-w-0">
             <div class="flex items-center gap-2 text-sm font-medium">
               <span :class="alert.status === 'resolved' ? 'text-emerald-600 dark:text-emerald-400' : alert.severity === 'critical' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'">{{ alert.status === 'resolved' ? '已恢复' : alert.severity === 'critical' ? '严重' : '提醒' }}</span>
@@ -144,7 +170,6 @@ onMounted(() => void load());
           <span v-else class="text-xs text-emerald-600 dark:text-emerald-400">{{ fmtDate(alert.resolved_at) }}</span>
         </div>
       </div>
-      <p v-if="dash.unknown_cost_calls" class="mt-3 text-[11px] text-slate-400">{{ dash.unknown_cost_calls }} 次调用缺少用量或费率，无法计算费用。</p>
     </section>
 
     <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">

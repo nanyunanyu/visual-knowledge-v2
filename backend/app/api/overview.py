@@ -109,6 +109,18 @@ def dashboard() -> dict[str, Any]:
             .limit(10)
         ).all()
         usage_row = db.execute(select(func.count(ModelUsage.id), func.coalesce(func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens), 0))).first()
+        usage_today = db.execute(
+            select(
+                func.count(ModelUsage.id),
+                func.coalesce(func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens), 0),
+            ).where(ModelUsage.created_at >= day_start, ModelUsage.created_at < now)
+        ).first()
+        usage_month = db.execute(
+            select(
+                func.count(ModelUsage.id),
+                func.coalesce(func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens), 0),
+            ).where(ModelUsage.created_at >= month_start, ModelUsage.created_at < now)
+        ).first()
         cost_today = db.scalar(select(func.coalesce(func.sum(ModelUsage.cost), 0)).where(ModelUsage.created_at >= day_start, ModelUsage.created_at < now, ModelUsage.currency == billing["currency"])) or 0
         cost_month = db.scalar(select(func.coalesce(func.sum(ModelUsage.cost), 0)).where(ModelUsage.created_at >= month_start, ModelUsage.created_at < now, ModelUsage.currency == billing["currency"])) or 0
         unknown_cost_calls = db.scalar(select(func.count(ModelUsage.id)).where(ModelUsage.cost.is_(None))) or 0
@@ -145,6 +157,10 @@ def dashboard() -> dict[str, Any]:
         ],
         "model_calls": int(usage_row[0]) if usage_row else 0,
         "model_tokens": int(usage_row[1]) if usage_row else 0,
+        "model_calls_today": int(usage_today[0]) if usage_today else 0,
+        "model_tokens_today": int(usage_today[1]) if usage_today else 0,
+        "model_calls_month": int(usage_month[0]) if usage_month else 0,
+        "model_tokens_month": int(usage_month[1]) if usage_month else 0,
         "model_cost_today": float(cost_today),
         "model_cost_month": float(cost_month),
         "model_currency": billing["currency"],

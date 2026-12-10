@@ -5,7 +5,7 @@ from datetime import timedelta
 from sqlalchemy import select
 
 from app.db import db_session, utcnow
-from app.db.models import AppSetting, Asset, ModelUsage, Site, SystemAlert
+from app.db.models import AppSetting, Asset, CollectionRun, ModelUsage, Site, SystemAlert
 from app.usage import (
     BillingSettingsInput,
     ModelRate,
@@ -49,6 +49,8 @@ def test_site_alerts_resolve_after_new_asset_is_ingested(isolated_env):
     now = utcnow()
     with db_session() as db:
         db.add(Site(id="site-1", slug="site-1", name="Test Site", collection_status="collecting", created_at=now - timedelta(hours=4)))
+        db.flush()
+        db.add(CollectionRun(id="run-1", site_id="site-1", trigger_kind="manual", status="running", started_at=now - timedelta(hours=4)))
         db.add(
             ModelUsage(
                 site_id="site-1",
@@ -74,3 +76,37 @@ def test_site_alerts_resolve_after_new_asset_is_ingested(isolated_env):
     with db_session() as db:
         alerts = db.scalars(select(SystemAlert)).all()
         assert all(row.status == "resolved" and row.resolved_at is not None for row in alerts)
+
+
+def test_scheduled_idle_site_does_not_raise_three_hour_alert(isolated_env):
+    now = utcnow()
+    with db_session() as db:
+        db.add(
+            Site(
+                id="scheduled-site",
+                slug="scheduled-site",
+                name="Scheduled but idle",
+                collection_status="mapped",
+                schedule_enabled=True,
+                next_run_at=now - timedelta(days=3),
+                created_at=now - timedelta(days=10),
+            )
+        )
+        db.add(
+            ModelUsage(
+                site_id="scheduled-site",
+                stage="site_map",
+                model="agent-model",
+                input_tokens=100,
+                output_tokens=100,
+                usage_known=True,
+                status="succeeded",
+                created_at=now - timedelta(days=5),
+            )
+        )
+
+    evaluate_alerts()
+
+    with db_session() as db:
+        alerts = db.scalars(select(SystemAlert)).all()
+        assert alerts == []

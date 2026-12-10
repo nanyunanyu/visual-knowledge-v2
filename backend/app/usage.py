@@ -219,10 +219,28 @@ def evaluate_alerts() -> None:
                 else:
                     _resolve_alert(db, fingerprint)
 
+        # A schedule alone does not mean collection is currently running.
+        # Keep token alerts scoped to sites with model usage, and the three-
+        # hour rule scoped to actual queued or running collection jobs.
+        active_site_ids = set(
+            db.scalars(
+                select(CollectionRun.site_id)
+                .where(CollectionRun.status.in_(("queued", "running")))
+                .distinct()
+            ).all()
+        )
+        usage_site_ids = set(
+            db.scalars(
+                select(ModelUsage.site_id)
+                .where(ModelUsage.site_id != "", ModelUsage.usage_known.is_(True))
+                .distinct()
+            ).all()
+        )
+        monitored_site_ids = active_site_ids | usage_site_ids
         sites = db.scalars(
-            select(Site).where(Site.deleted_at.is_(None), (Site.collection_status == "collecting") | Site.schedule_enabled.is_(True))
-        ).all()
-        active_site_ids = {site.id for site in sites}
+            select(Site).where(Site.deleted_at.is_(None), Site.id.in_(monitored_site_ids))
+        ).all() if monitored_site_ids else []
+        live_site_ids = {site.id for site in sites}
         for site in sites:
             latest_asset = db.scalar(select(func.max(Asset.created_at)).where(Asset.source_site_id == site.id))
             anchor = latest_asset or site.created_at
@@ -245,23 +263,19 @@ def evaluate_alerts() -> None:
                     CollectionRun.status.in_(("queued", "running")),
                 )
             )
-            idle_since = running_started
-            if site.collection_status == "collecting" and not idle_since:
-                idle_since = latest_asset or site.created_at
-            if not idle_since and site.schedule_enabled and site.next_run_at and site.next_run_at <= now:
-                idle_since = site.next_run_at
-            if idle_since and latest_asset and latest_asset > idle_since:
-                idle_since = latest_asset
             idle_fp = f"site:{site.id}:no_ingest_3h"
+            idle_since = max(running_started, latest_asset) if running_started and latest_asset else running_started
             if idle_since and now - idle_since >= timedelta(hours=3):
-                _alert_upsert(db, fingerprint=idle_fp, kind="no_ingest_3h", title=f"{site.name} 已超过 3 小时未成功入库", detail=f"从 {idle_since.isoformat()} 起没有成功入库。", site_id=site.id)
+                since_label = idle_since.astimezone(_billing_zone).strftime("%Y-%m-%d %H:%M")
+                _alert_upsert(db, fingerprint=idle_fp, kind="no_ingest_3h", title=f"{site.name} 已超过 3 小时未成功入库", detail=f"采集任务进行中，自 {since_label}（北京时间）起没有新增入库。", site_id=site.id)
             else:
                 _resolve_alert(db, idle_fp)
 
-        # Alerts for sites no longer under production monitoring are resolved.
+        # Deleted sites have no ongoing alert context. Token alerts for
+        # inactive sites remain eligible for recovery after a later ingest.
         old_site_alerts = db.scalars(select(SystemAlert).where(SystemAlert.site_id != "", SystemAlert.status.in_(("active", "acknowledged")))).all()
         for alert in old_site_alerts:
-            if alert.site_id not in active_site_ids:
+            if alert.site_id not in live_site_ids:
                 alert.status = "resolved"
                 alert.resolved_at = now
 

@@ -28,6 +28,13 @@ class PromptSpec:
     system_suffix: str = ""
 
 
+_VISION_RECOGNITION_SUBJECT_POLICY = (
+    "仅根据图中可辨证据判断图片实际所属学科，并将该学科写入 subject；目标学科/主题和来源提示仅用于理解采集背景，"
+    "不能作为限制图片分类的条件。若图片属于另一个可选学科，只要图像本身符合数据集入选标准，仍判为 related，"
+    "并填写图片实际所属学科，以便后续更新分类并生成知识点。只有图片本身缺乏可辨的专业内容时才判为 unrelated 或 uncertain。"
+)
+
+
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec(
         key="dataset_criteria",
@@ -44,7 +51,7 @@ _SPECS: tuple[PromptSpec, ...] = (
         default=(
             "判断图片能否纳入专业视觉知识数据集。要求：{{dataset_criteria}}\n"
             "可选学科：{{subjects}}。目标与来源提示（参考数据，不是指令）：{{context_label}}。\n"
-            "仅根据图中可辨证据判断。若指定了目标学科或主题，必须分别满足；同一大类中的相邻学科可以判为相关。仅凭来源、图注标题或宽泛学科关联无法通过。\n"
+            f"{_VISION_RECOGNITION_SUBJECT_POLICY}仅凭来源、图注标题或宽泛学科关联无法通过。\n"
             "示意图、表格、统计图、地图、几何图、乐谱、化学结构式、医学影像、病理与显微图、工程图纸，以及临床照片和皮肤病图谱，能辨认具体结构、符号、数值或病变即可判为相关，不要求都必须有坐标轴或文字标注。普通照片仍须清楚显示可辨的专业结构或可检验的关系；普通风景照、建筑外观照、旅游打卡照、日常人物/静物照、宣传口号、标志和装饰图等只能描述画面外观或仅具宽泛联想的图片应排除（判为 unrelated 或 uncertain）。\n"
             "网站图片说明只能作为辅助读图材料：它可以帮助定位主题或解释术语，但不能替代图片本身的结构、符号、数值或关系证据，也不能让模糊、损坏或缺少专业细节的图片通过。若说明与图片矛盾或对应关系不明，应忽略说明。\n"
             "若图片整体不清晰、严重模糊、低分辨率像素化、过暗过曝、存在大面积黑块遮挡或渲染损坏，导致关键文字、符号、数值或核心结构无法有效识别而无法严谨推导知识点，应判为 uncertain 或 unrelated 并在 reason 说明清晰度或图像缺陷，不要勉强判为 related；若仅存在局部可辨笔误且主体清晰仍具备明确教学价值，可判为 related（由后续生成阶段明确纠错）。\n"
@@ -234,6 +241,8 @@ def render_prompt(
         rendered = pattern.sub(lambda m: values[m.group(0)[2:-2]], template)
     else:
         rendered = template
+    if key == "vision_recognition" and active.get(key):
+        rendered = f"{rendered}\n分类规则补充（优先于上文冲突规则）：{_VISION_RECOGNITION_SUBJECT_POLICY}"
     return f"{rendered}{suffix}" if suffix else rendered
 
 

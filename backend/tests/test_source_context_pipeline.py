@@ -115,6 +115,22 @@ def test_screening_rejection_withholds_text_in_generation_and_audit(collected_as
     assert not replies
 
 
+def test_screening_reclassifies_valid_cross_major_subject(collected_asset: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    screen = {**_screen("helpful"), "subject": "生物学", "reason": "图中植物组织结构和细胞排列清晰可辨"}
+    replies = [screen, {**GENERATION, "source_description_status": "helpful"}, _audit(True)]
+    calls = _mock_models(monkeypatch, replies)
+
+    result = vision.process_asset_pipeline(collected_asset)
+
+    assert result["ai_stage_state"] == "audit_passed"
+    detail = get_asset_detail(collected_asset)
+    assert detail["subfield"] == "生物学"
+    assert detail["discipline"] == "科学"
+    assert "优先于上文冲突规则" in calls[0][1]
+    assert calls[1][0] == "知识点生成"
+    assert not replies
+
+
 def test_fix_evaluation_is_saved_and_audit_ignores_rejected_source(collected_asset: str, monkeypatch: pytest.MonkeyPatch) -> None:
     replies = [
         _screen("helpful"), {**GENERATION, "source_description_status": "limited"}, _audit(False),

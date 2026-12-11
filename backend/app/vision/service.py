@@ -43,15 +43,6 @@ def _han_count(value: str) -> int:
     return len(re.findall(r"[\u4e00-\u9fff]", value))
 
 
-def _same_major(left: str, right: str) -> bool:
-    if not left or not right:
-        return False
-    if left == right:
-        return True
-    g = constants.VISION_CATEGORIES.get(left)
-    return bool(g) and g == constants.VISION_CATEGORIES.get(right)
-
-
 def annotation_hash(discipline: str, subfield: str, image_type: str, knowledge_point: str, description: str) -> str:
     payload = json.dumps([discipline.strip(), subfield.strip(), image_type.strip(), knowledge_point.strip(), description.strip()], ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -284,9 +275,6 @@ def _run_screening_encoded(
         if rel == "related":
             if subject not in constants.VISION_CATEGORIES or len(reason) < 8:
                 raise ValueError("invalid subject/reason")
-            target = str(context.get("subject") or "")
-            if target and subject != target and not _same_major(subject, target):
-                rel, subject, image_type, reason = "unrelated", "", "", f"与目标学科不符：{reason}"
         evaluation = model_evaluation(parsed, context)
         return {
             "relevance": rel,

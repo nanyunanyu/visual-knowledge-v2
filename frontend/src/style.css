@@ -9,6 +9,14 @@
   code, pre, textarea.font-mono {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
+
+  button:not(:disabled) {
+    transition: filter 120ms ease;
+  }
+
+  button:not(:disabled):hover {
+    filter: brightness(0.94);
+  }
 }
 
 .tabular-nums {

@@ -19,11 +19,13 @@ from ..db.models import (
     AssetEvent,
     AssetHash,
     AssetObservation,
+    AssetSourceContext,
     CollectionRun,
     Site,
     SiteScope,
     SiteSeenItem,
 )
+from ..source_context import normalize_item_context
 from ..storage import get_storage
 
 
@@ -113,7 +115,8 @@ def ingest_item_bytes(
     source_url = resolved_url or str(item.get("image_url") or item.get("page_url") or "")
     page_url = str(item.get("page_url") or "")[:2000]
     title = str(item.get("title") or "").strip()[:500]
-    desc = str(item.get("description") or "").strip()[:9000]
+    source_context = normalize_item_context(item)
+    desc = source_context["raw_description"]
     license_name = str(item.get("license") or site_license or "").strip()[:500]
     attribution = str(item.get("attribution") or "").strip()[:1000]
 
@@ -189,6 +192,18 @@ def ingest_item_bytes(
         )
         db.add(asset)
         db.flush()
+        db.add(
+            AssetSourceContext(
+                asset_id=asset_id,
+                raw_description=source_context["raw_description"],
+                source_kind=source_context["source_kind"],
+                source_url=source_context["source_url"],
+                match_method=source_context["match_method"],
+                confidence=source_context["confidence"],
+                status="unassessed" if desc else "missing",
+                reason=source_context["extraction_note"],
+            )
+        )
 
         db.add(
             AssetHash(

@@ -218,6 +218,23 @@ class Asset(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class AssetSourceContext(Base):
+    __tablename__ = "asset_source_contexts"
+    asset_id: Mapped[str] = mapped_column(Text, ForeignKey("assets.id", ondelete="CASCADE"), primary_key=True)
+    raw_description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    source_kind: Mapped[str] = mapped_column(Text, default="unknown", nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    match_method: Mapped[str] = mapped_column(Text, default="unknown", nullable=False)
+    confidence: Mapped[str] = mapped_column(Text, default="low", nullable=False)
+    status: Mapped[str] = mapped_column(Text, default="unassessed", nullable=False)
+    reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    prompt_injected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_prompt_injected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    evaluated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
 class AssetHash(Base):
     __tablename__ = "asset_hashes"
     sha256: Mapped[str] = mapped_column(Text, primary_key=True)

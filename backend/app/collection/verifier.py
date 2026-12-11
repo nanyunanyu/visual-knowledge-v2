@@ -15,6 +15,7 @@ from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Site, SiteAdapter, SiteScope
 from ..errors import BusinessError
 from ..sites import url_utils
+from ..source_context import summarize_item_contexts
 from . import sandbox_client
 
 
@@ -199,6 +200,7 @@ def dry_run_verify_script(
         "run1_next_cursor": next_cursor,
         "run2_items": len(items2),
         "sample_checks": sample_checks,
+        "description_stats": summarize_item_contexts(items1),
         "valid_sample_count": len(valid_samples),
         "cursor_resume_check": cursor_test,
         "verification_status": verification_status,

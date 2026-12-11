@@ -21,10 +21,11 @@ CONTRACT_GUIDE = """
 3. 允许标准库（urllib, json, re, html, time, pathlib）或 httpx, bs4, lxml, playwright.sync_api。禁止连接内网或本地数据库。每次翻页/请求间隔 0.2~0.5 秒。
 4. 合法输出事件：
    - 翻页事件：`{"event": "page", "url": "...", "cursor": "..."}`
-   - 条目事件：`{"event": "item", "image_url": "...", "page_url": "...", "stable_id": "...", "title": "...", "description": "...", "license": "...", "attribution": "...", "request_headers": {"Referer": "..."}}`（若通过 Playwright/签名落盘本地图，写入 `Path(ctx["artifacts_dir"]) / "xxx.png"` 并附加 `"local_file": "xxx.png"`）。
+   - 条目事件：`{"event": "item", "image_url": "...", "page_url": "...", "stable_id": "...", "title": "...", "description": "...", "description_meta": {"source_kind": "figcaption|detail_page|api|alt|item_text", "source_url": "...", "match_method": "same_figure|same_detail|same_api_record|same_item|same_image", "confidence": "high|medium|low"}, "license": "...", "attribution": "...", "request_headers": {"Referer": "..."}}`（若通过 Playwright/签名落盘本地图，写入 `Path(ctx["artifacts_dir"]) / "xxx.png"` 并附加 `"local_file": "xxx.png"`）。
    - 受阻事件：`{"event": "gate", "reason": "login|captcha|paywall", "message": "..."}`
    - 结束事件：`{"event": "done", "next_cursor": "...", "exhausted": true/false}`
-5. 严格断点语义：
+5. 图片说明语义：若网站存在逐图图注、详情页说明或 API 描述，必须按图片 ID、详情页或同一条目建立对应关系；不能把整页公共介绍复制到每张图片。说明无法可靠对应时省略 `description` 或将 `confidence` 设为 `low`。
+6. 严格断点语义：
    - 达到 `ctx["max_pages"]` 或 `ctx["max_items"]` 截断退出时，必须返回 `exhausted: False` 和指向**下一页**的 `next_cursor`。
    - 只有确认再无下一页数据时才返回 `exhausted: True` 与 `next_cursor: ""`。
    - 当 `ctx["cursor"]` 非空时，必须直接从该游标对应的下一页或偏移继续，绝对不能再重复返回第一页条目。

@@ -16,11 +16,12 @@ from sqlalchemy import select, update
 
 from .. import config, constants, jobs, prompts
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import AiBatchJob, Asset, AssetAnnotation, AssetEvent, Site
+from ..db.models import AiBatchJob, Asset, AssetAnnotation, AssetEvent, AssetSourceContext, Site
 from ..errors import BusinessError
 from ..usage import usage_context
 from ..llm import client as llm_client
 from ..storage import get_storage
+from ..source_context import build_asset_context, model_evaluation, prompt_context, save_context_evaluation
 
 
 class _DraftProblem(Exception):
@@ -244,9 +245,13 @@ def _accept_audit(parsed: dict[str, Any]) -> dict[str, Any]:
 
 
 def _asset_context(asset: Asset, ann: AssetAnnotation) -> dict[str, Any]:
-    context = dict(ann.target_context_json or {})
+    context = {k: v for k, v in (ann.target_context_json or {}).items() if not k.startswith("source_description")}
     if asset.raw_title:
         context.setdefault("raw_title", asset.raw_title[:200])
+    with db_session() as db:
+        source_context = db.get(AssetSourceContext, asset.id)
+        source_data = build_asset_context(asset, source_context)
+    context.update(source_data)
     return context
 
 
@@ -257,13 +262,14 @@ def _run_screening_encoded(
     *,
     usage_asset_id: str = "",
     usage_site_id: str = "",
-) -> dict[str, str]:
+) -> dict[str, Any]:
     base, api_key, model = settings
     prompt = prompts.render_prompt(
         "vision_recognition",
-        {"subjects": "、".join(constants.VISION_CATEGORIES), "context_label": json.dumps(context, ensure_ascii=False)},
-        suffix='\n只返回 JSON：{"relevance":"related|unrelated|uncertain","reason":"...","subject":"...","image_type":"..."}',
+        {"subjects": "、".join(constants.VISION_CATEGORIES), "context_label": json.dumps({k: v for k, v in context.items() if not k.startswith("source_description")}, ensure_ascii=False)},
+        suffix='\n只返回 JSON：{"relevance":"related|unrelated|uncertain","reason":"...","subject":"...","image_type":"...","source_description_status":"missing|unassessed|helpful|limited|rejected","source_description_reason":"..."}',
     )
+    prompt += prompt_context(context)
     usage: dict[str, Any] = {}
     try:
         with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="recognition"):
@@ -281,14 +287,21 @@ def _run_screening_encoded(
             target = str(context.get("subject") or "")
             if target and subject != target and not _same_major(subject, target):
                 rel, subject, image_type, reason = "unrelated", "", "", f"与目标学科不符：{reason}"
-        return {"relevance": rel, "reason": reason, "subject": subject, "image_type": image_type}
+        evaluation = model_evaluation(parsed, context)
+        return {
+            "relevance": rel,
+            "reason": reason,
+            "subject": subject,
+            "image_type": image_type,
+            **evaluation,
+        }
     except BusinessError:
         raise
     except Exception as exc:
         raise BusinessError(502, f"视觉初筛返回异常：{exc}") from exc
 
 
-def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str, str]) -> dict[str, str]:
+def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str, str]) -> dict[str, Any]:
     encoded = _encode_asset_image(asset.storage_key, edge=1024, quality=78)
     return _run_screening_encoded(
         encoded,
@@ -309,15 +322,16 @@ def _run_generation_encoded(
     fix_context: dict[str, Any] | None = None,
     usage_asset_id: str = "",
     usage_site_id: str = "",
-) -> dict[str, str]:
+) -> dict[str, Any]:
     base, api_key, model = settings
     classification = json.dumps({"学科": subject, "图像类型": image_type or "专业图像"}, ensure_ascii=False)
-    gen_suffix = '\n只返回 JSON：{"supported":true|false,"image_issue":"无或具体图片错误说明","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因"}'
+    gen_suffix = '\n只返回 JSON：{"supported":true|false,"image_issue":"无或具体图片错误说明","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因","source_description_status":"missing|unassessed|helpful|limited|rejected","source_description_reason":"..."}'
     base_prompt = prompts.render_prompt(
         "vision_generation",
-        {"classification": classification, "context_label": json.dumps(context, ensure_ascii=False)},
+        {"classification": classification, "context_label": json.dumps({k: v for k, v in context.items() if not k.startswith("source_description")}, ensure_ascii=False)},
         suffix=gen_suffix,
     )
+    base_prompt += prompt_context(context)
     if fix_context:
         issues_txt = "\n".join(f"- [{i.get('category')}] {i.get('detail')}" for i in fix_context.get("blocking_issues") or [])
         draft_json = json.dumps(fix_context.get("draft") or {}, ensure_ascii=False)
@@ -347,8 +361,21 @@ def _run_generation_encoded(
             )
         try:
             parsed = _parse_json_dict(res)
+            evaluation = model_evaluation(parsed, context)
+            if usage_asset_id:
+                save_context_evaluation(
+                    usage_asset_id,
+                    status=evaluation["source_description_status"],
+                    reason=evaluation["source_description_reason"],
+                    prompt_injected=evaluation["source_description_prompt_injected"],
+                )
+            if evaluation["source_description_status"] == "rejected":
+                old_source_prompt = prompt_context(context)
+                context = {k: v for k, v in context.items() if k != "source_description"}
+                context.update({k: v for k, v in evaluation.items() if k != "source_description_prompt_injected"})
+                base_prompt = base_prompt.replace(old_source_prompt, prompt_context(context))
             accepted = _accept_generation(parsed, subject, image_type or "专业图像")
-            return accepted
+            return {**accepted, **evaluation}
         except _UnsupportedImage:
             raise
         except BusinessError:
@@ -378,7 +405,7 @@ def _run_generation(
     subject: str,
     image_type: str,
     fix_context: dict[str, Any] | None = None,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     encoded = _encode_asset_image(asset.storage_key, edge=1600, quality=88)
     return _run_generation_encoded(
         encoded,
@@ -395,8 +422,8 @@ def _run_generation(
 def _run_audit_encoded(
     encoded: str,
     context: dict[str, Any],
-    annotation: dict[str, str],
-    settings: tuple[str, str, str],
+    annotation: dict[str, Any],
+    settings: tuple[str, str, str, str],
     *,
     usage_asset_id: str = "",
     usage_site_id: str = "",
@@ -411,10 +438,11 @@ def _run_audit_encoded(
         {
             "classification": classification,
             "annotation": json.dumps(ann_payload, ensure_ascii=False),
-            "context_label": json.dumps(context, ensure_ascii=False),
+            "context_label": json.dumps({k: v for k, v in context.items() if not k.startswith("source_description")}, ensure_ascii=False),
         },
         suffix='\n只返回 JSON：{"passed":true,"blocking_issues":[{"category":"图片有误未指出|知识点错误|过度推理|图文不符|图像不可用","detail":"..."}],"summary":"...","fix_instruction":"..."}',
     )
+    prompt += prompt_context(context)
     usage: dict[str, Any] = {}
     try:
         with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="audit"):
@@ -432,7 +460,7 @@ def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], s
     encoded = _encode_asset_image(asset.storage_key, edge=1600, quality=88)
     return _run_audit_encoded(
         encoded,
-        dict(ann.target_context_json or {}),
+        _asset_context(asset, ann),
         annotation,
         settings,
         usage_asset_id=asset.id,
@@ -552,6 +580,12 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
                 if ann:
                     ann.ai_stage_state = "recognition_running"
             scr = _run_screening(asset_snap, ann_snap, vis_settings)
+            save_context_evaluation(
+                asset_id,
+                status=scr.get("source_description_status", "unassessed"),
+                reason=scr.get("source_description_reason", ""),
+                prompt_injected=bool(scr.get("source_description_prompt_injected")),
+            )
             if scr["relevance"] != "related":
                 with db_session() as db:
                     advisory_lock(db, f"asset:{asset_id}")

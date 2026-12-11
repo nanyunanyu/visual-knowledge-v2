@@ -659,6 +659,22 @@ onUnmounted(() => {
             <div>有效样图：<strong>{{ dryRunReport.valid_sample_count ?? '—' }}</strong></div>
             <div>第2轮续采：<strong>{{ dryRunReport.run2_items ?? '—' }}</strong></div>
           </div>
+          <div v-if="dryRunReport.description_stats" class="rounded-lg border border-sky-200 bg-sky-50 p-2.5 dark:border-sky-800 dark:bg-sky-950/40">
+            <div class="font-medium">图片说明提取</div>
+            <div class="mt-1 text-slate-600 dark:text-slate-300">
+              有说明 {{ dryRunReport.description_stats.items_with_description ?? 0 }} 条 · 有对应元数据 {{ dryRunReport.description_stats.items_with_metadata ?? 0 }} 条
+              · 覆盖率 {{ Math.round((dryRunReport.description_stats.coverage ?? 0) * 100) }}%
+            </div>
+            <div class="mt-1 text-slate-600 dark:text-slate-300">对应置信度：高 {{ dryRunReport.description_stats.confidence?.high ?? 0 }} · 中 {{ dryRunReport.description_stats.confidence?.medium ?? 0 }} · 低 {{ dryRunReport.description_stats.confidence?.low ?? 0 }}</div>
+            <p v-if="dryRunReport.description_stats.repeated_description_groups" class="mt-1 text-amber-700 dark:text-amber-300">发现 {{ dryRunReport.description_stats.repeated_description_groups }} 组重复说明，请核对是否误用了公共页面介绍。</p>
+            <div v-if="dryRunReport.description_stats.samples?.length" class="mt-2 space-y-1">
+              <div v-for="(s, idx) in dryRunReport.description_stats.samples" :key="idx" class="rounded bg-white/70 p-1.5 dark:bg-slate-900/60">
+                <p>{{ s.description }}</p>
+                <p class="mt-1 break-all text-[11px] text-slate-500">图片：{{ s.image_url || '未知' }}</p>
+                <p class="break-all text-[11px] text-slate-500">说明来源：{{ s.description_meta?.source_url || '未知' }} · {{ s.description_meta?.source_kind || '未知' }} · {{ s.description_meta?.match_method || '未知' }}</p>
+              </div>
+            </div>
+          </div>
           <div v-if="dryRunReport.cursor_resume_check" class="rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
             <div class="font-medium">
               Cursor 断点校验：

@@ -8,8 +8,9 @@ from sqlalchemy import func, or_, select
 
 from .. import constants
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import Asset, AssetAnnotation, AssetEvent, DeliveryBatch
+from ..db.models import Asset, AssetAnnotation, AssetEvent, AssetSourceContext, DeliveryBatch
 from ..errors import BusinessError
+from ..source_context import context_payload
 from ..storage import get_storage
 from ..vision import service as vision_svc
 
@@ -95,7 +96,7 @@ def _apply_filters(stmt, f: AssetFilters):
     return stmt
 
 
-def _serialize_row(asset: Asset, ann: AssetAnnotation) -> dict[str, Any]:
+def _serialize_row(asset: Asset, ann: AssetAnnotation, source_context: AssetSourceContext | None = None) -> dict[str, Any]:
     return {
         "id": asset.id,
         "original_filename": asset.original_filename,
@@ -117,6 +118,7 @@ def _serialize_row(asset: Asset, ann: AssetAnnotation) -> dict[str, Any]:
         "license_verified": asset.license_verified,
         "raw_title": asset.raw_title,
         "raw_description": asset.raw_description,
+        "source_context": context_payload(source_context, asset),
         "discipline": ann.discipline,
         "subfield": ann.subfield,
         "image_type": ann.image_type,
@@ -152,7 +154,15 @@ def list_assets(filters: AssetFilters, *, limit: int = 50, offset: int = 0) -> d
     with db_session() as db:
         total = db.scalar(select(func.count()).select_from(filtered.subquery())) or 0
         rows = db.execute(filtered.order_by(Asset.created_at.desc(), Asset.id).limit(limit).offset(offset)).all()
-        items = [_serialize_row(a, ann) for a, ann in rows]
+        contexts = {}
+        if rows:
+            contexts = {
+                context.asset_id: context
+                for context in db.scalars(
+                    select(AssetSourceContext).where(AssetSourceContext.asset_id.in_([a.id for a, _ in rows]))
+                ).all()
+            }
+        items = [_serialize_row(a, ann, contexts.get(a.id)) for a, ann in rows]
     return {"items": items, "total": total}
 
 
@@ -163,7 +173,8 @@ def get_asset_detail(asset_id: str) -> dict[str, Any]:
         if not asset or not ann:
             raise BusinessError(404, "资产不存在")
         events = db.scalars(select(AssetEvent).where(AssetEvent.asset_id == asset_id).order_by(AssetEvent.id.desc()).limit(30)).all()
-        data = _serialize_row(asset, ann)
+        source_context = db.get(AssetSourceContext, asset_id)
+        data = _serialize_row(asset, ann, source_context)
         data["events"] = [{"action": e.action, "detail": e.detail, "created_at": e.created_at.isoformat()} for e in events]
         return data
 

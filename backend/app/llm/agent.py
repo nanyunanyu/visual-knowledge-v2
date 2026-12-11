@@ -26,6 +26,17 @@ SITE_MANIFEST_SCHEMA = object_schema(
     site_kind={"type": "string", "enum": ["html_gallery", "spa_json", "mediawiki_api", "rest_api", "sitemap", "mixed", "unknown"]},
     estimated_total={"type": "integer"},
     two_hop_detail={"type": "boolean"},
+    description_strategy={
+        **object_schema(
+            supported={"type": "boolean"},
+            source_kinds={"type": "array", "items": {"type": "string"}},
+            match_rule={"type": "string"},
+            two_hop_required={"type": "boolean"},
+            notes={"type": "string"},
+        ),
+        "type": ["object", "null"],
+        "description": "逐图说明提取策略；未评估时返回 null。",
+    },
     strategy_summary={"type": "string"},
     media_hosts={"type": "array", "items": {"type": "string"}},
     scopes={

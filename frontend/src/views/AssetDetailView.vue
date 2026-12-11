@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ArrowLeft, Check, ChevronLeft, ChevronRight, Save, ShieldCheck, Sparkles, X, ZoomIn, ZoomOut } from "lucide-vue-next";
 import { AI_STATE_META, api, AUDIT_STATUS_META, toast, type Data } from "../api";
 import StatusBadge from "../components/ui/StatusBadge.vue";
+import SourceContextPanel from "../components/assets/SourceContextPanel.vue";
 
 const props = defineProps<{ qualityOnly?: boolean }>();
 const route = useRoute();
@@ -218,6 +219,8 @@ onUnmounted(() => {
         <div v-if="asset.image_issue" class="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-100">
           <strong>原图勘误提示：</strong>{{ asset.image_issue }}
         </div>
+
+        <SourceContextPanel :context="asset.source_context" :description="asset.raw_description" />
       </div>
 
       <!-- Form & Audit Pane -->

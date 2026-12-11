@@ -70,6 +70,8 @@ python -m app.commands.cli sync-collectors
 
 ## Local Development & Tests
 
+网站图片说明辅助知识点生成的字段契约、模块清单、兼容范围与部署步骤见 [功能说明](docs/source-image-context.md)。
+
 ```bash
 # Backend tests (requires PostgreSQL; default TEST_DATABASE_URL points to local port 15433)
 cd backend

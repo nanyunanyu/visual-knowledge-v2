@@ -13,6 +13,8 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from PIL import Image
 
+from .image_context import attach_image_descriptions
+
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -267,7 +269,7 @@ def probe_http(
             )
         ][:20]
         result["links"] = head_links + pager_links
-        result["images"] = parser.images[:40]
+        result["images"] = attach_image_descriptions(text, final_url, parser.images[:40])
         result["meta_images"] = parser.meta_images[:10]
         result["embedded_scripts"] = parser.scripts[:8]
         result["html_digest"] = _strip_html_noise(text)
@@ -277,16 +279,30 @@ def probe_http(
     return result
 
 
-_BROWSER_DIGEST_JS = """() => {
+_BROWSER_DIGEST_JS = r"""() => {
   const title = document.title || "";
   const images = [];
   for (const img of document.querySelectorAll("img")) {
     const rect = img.getBoundingClientRect();
     const anchor = img.closest("a[href]");
+    const figure = img.closest("figure");
+    const caption = figure && figure.querySelectorAll("img").length === 1
+      ? Array.from(figure.querySelectorAll("figcaption")).find(el => el.closest("figure") === figure) : null;
+    const described = (img.getAttribute("aria-describedby") || "").split(/\s+/).map(id => id ? document.getElementById(id) : null).filter(Boolean);
+    const item = img.closest("article, li, figure");
+    const rawItemText = item && item.querySelectorAll("img").length === 1 ? (item.innerText || "").replace(/\s+/g, " ").trim() : "";
+    const itemText = rawItemText.length <= 1200 ? rawItemText : "";
+    const captionText = caption ? (caption.innerText || "").replace(/\s+/g, " ").trim().slice(0, 2000) : "";
+    const describedText = described.map(el => (el.innerText || "").replace(/\s+/g, " ").trim()).join(" ").slice(0, 2000);
+    const description = captionText || describedText || itemText || (img.getAttribute("alt") || "").slice(0, 500);
+    const sourceKind = captionText ? "figcaption" : describedText ? "aria_describedby" : itemText ? "item_text" : (img.getAttribute("alt") ? "alt" : "");
+    const matchMethod = captionText ? "same_figure" : describedText ? "describedby_id" : itemText ? "same_item" : (description ? "same_image" : "");
     images.push({
       src: img.currentSrc || img.getAttribute("src") || img.getAttribute("data-src") || "",
       srcset: (img.getAttribute("srcset") || "").slice(0, 240),
       alt: (img.getAttribute("alt") || "").slice(0, 120),
+      description,
+      description_meta: description ? { source_kind: sourceKind, source_url: location.href, match_method: matchMethod, confidence: ["figcaption", "aria_describedby"].includes(sourceKind) ? "high" : itemText ? "medium" : "low" } : {},
       naturalWidth: img.naturalWidth || 0,
       naturalHeight: img.naturalHeight || 0,
       visible: rect.width > 0 && rect.height > 0,
@@ -301,14 +317,14 @@ _BROWSER_DIGEST_JS = """() => {
     seen.add(a.href);
     links.push({
       url: a.href,
-      text: (a.innerText || a.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim().slice(0, 80),
+      text: (a.innerText || a.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 80),
       rel: a.getAttribute("rel") || ""
     });
     if (links.length >= 120) break;
   }
   const controls = [];
   for (const el of document.querySelectorAll("button, a[rel='next'], [class*='pag'], [class*='next'], [class*='more']")) {
-    const label = (el.innerText || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim().slice(0, 60);
+    const label = (el.innerText || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 60);
     if (!label && !el.getAttribute("href")) continue;
     controls.push({
       tag: el.tagName.toLowerCase(),
@@ -332,7 +348,7 @@ _BROWSER_DIGEST_JS = """() => {
   let bodyDigest = "";
   if (root) {
     for (const bad of root.querySelectorAll("script, style, svg, noscript")) bad.remove();
-    bodyDigest = root.innerHTML.replace(/\\s+/g, " ").slice(0, 10000);
+    bodyDigest = root.innerHTML.replace(/\s+/g, " ").slice(0, 10000);
   }
   return { title, images, links, controls, embeddedScripts, bodyDigest };
 }"""

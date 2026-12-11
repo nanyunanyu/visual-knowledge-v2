@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { api, toast, type Data } from "../../api";
+import HelpTooltip from "../ui/HelpTooltip.vue";
 
 const emit = defineEmits<{ saved: [] }>();
 const form = ref<Data>({ enabled: false, host: "", port: 587, security: "starttls", username: "", password: "", clear_password: false, password_configured: false, sender_email: "", sender_name: "生产预警", recipients: [""] });
@@ -51,9 +52,9 @@ onMounted(load);
 
 <template>
   <section class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-    <div class="mb-4">
+    <div class="mb-4 flex items-center gap-1">
       <h2 class="text-sm font-semibold">邮件通知设置</h2>
-      <p class="mt-1 text-xs leading-5 text-slate-500">此 SMTP 配置和收件人供预警与用量汇总共用。预警触发和恢复时发送邮件，持续中的同一条预警不会重复发送。</p>
+      <HelpTooltip label="邮件通知说明" text="SMTP 和收件人供预警、用量汇总共用。预警触发和恢复时发邮件，持续中的同一预警不重复发送。" />
     </div>
 
     <label class="mb-5 flex items-center gap-2 text-sm">

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import { toast } from "../../api";
+import HelpTooltip from "../ui/HelpTooltip.vue";
 import { getUsageReportSettings, saveUsageReportSettings, sendUsageReport, type UsageReportSettings } from "../../api/alerts";
 
 const state = ref<UsageReportSettings | null>(null);
@@ -83,13 +84,13 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); });
 
 <template>
   <section class="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-    <div><h2 class="text-sm font-semibold">定时用量汇总</h2><p class="mt-1 text-xs leading-5 text-slate-500">按所选统计范围发送 token 和费用，复用下方 SMTP 及收件人；此开关独立于生产预警邮件。</p></div>
+    <div class="flex items-center gap-1"><h2 class="text-sm font-semibold">定时用量汇总</h2><HelpTooltip label="定时用量汇总说明" text="发送所选范围的 token 和费用，零消耗也发送。共用下方 SMTP 和收件人，开关独立于预警邮件。" /></div>
     <p v-if="loading" class="text-xs text-slate-400">加载配置中…</p>
     <template v-else-if="state">
-      <p v-if="!state.smtp_ready" class="rounded-lg bg-amber-50 p-3 text-xs text-amber-700 dark:bg-amber-950/30 dark:text-amber-400">请先在下方保存完整的邮件通知设置及收件人，再启用汇总或立即发送。</p>
+      <p v-if="!state.smtp_ready" class="rounded-lg bg-amber-50 p-3 text-xs text-amber-700 dark:bg-amber-950/30 dark:text-amber-400">请先配置邮件通知和收件人。</p>
       <label class="flex items-center gap-2 text-sm"><input v-model="enabled" type="checkbox" @change="prepareNextRun" />启用定时用量汇总</label>
       <fieldset class="space-y-2 text-sm">
-        <legend class="font-medium">邮件统计范围</legend>
+        <legend class="flex items-center gap-1 font-medium">邮件统计范围<HelpTooltip label="邮件统计范围说明" text="当天和本月按北京时间划分；累计包含全部历史调用。不同币种分别列出，未知用量或费用单独注明。" /></legend>
         <div class="flex flex-wrap gap-4">
           <label class="flex items-center gap-2"><input v-model="selectedPeriods" type="checkbox" value="today" />当天</label>
           <label class="flex items-center gap-2"><input v-model="selectedPeriods" type="checkbox" value="month" />本月</label>
@@ -101,9 +102,9 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); });
         <input id="usage-report-interval" v-model.number="interval" type="number" min="1" step="1" class="w-28 rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950" />
         <select v-model.number="unit" aria-label="汇总间隔单位" class="rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950"><option :value="1">分钟</option><option :value="60">小时</option><option :value="1440">天</option></select>
         <span>发送一次</span>
+        <HelpTooltip label="汇总间隔说明" text="输入正整数，间隔支持 1 分钟至 365 天。" />
       </div>
-      <label class="block max-w-sm space-y-1 text-sm">下次发送时间（北京时间）<input v-model="nextRunLocal" type="datetime-local" :disabled="!enabled" class="w-full rounded-lg border border-slate-200 px-3 py-2 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950" /></label>
-      <p class="text-xs leading-5 text-slate-500">最小间隔 1 分钟，最大 365 天。下次发送时间作为后续间隔的起点；零消耗也发送。当天和本月按北京时间日历边界起算，累计包含数据库全部历史调用。不同币种分别列出，未知用量或费用会单独注明。</p>
+      <div class="max-w-sm space-y-1 text-sm"><div class="flex items-center gap-1"><label for="usage-report-next-run">下次发送时间（北京时间）</label><HelpTooltip label="下次发送时间说明" text="请选择未来时间，后续按此时间和已选间隔发送。" /></div><input id="usage-report-next-run" v-model="nextRunLocal" type="datetime-local" :disabled="!enabled" class="w-full rounded-lg border border-slate-200 px-3 py-2 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950" /></div>
       <dl class="grid gap-3 rounded-lg bg-slate-50 p-3 text-xs sm:grid-cols-2 dark:bg-slate-950">
         <div><dt class="text-slate-500">下次发送（北京时间）</dt><dd class="mt-1">{{ date(state.next_run_at) }}</dd></div>
         <div><dt class="text-slate-500">上次成功（北京时间）</dt><dd class="mt-1">{{ date(state.last_sent_at) }}</dd></div>

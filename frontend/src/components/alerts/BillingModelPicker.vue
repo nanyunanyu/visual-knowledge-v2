@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import { toast } from "../../api";
 import { fetchBillingModels, type BillingCatalog, type ProfileKind } from "../../api/alerts";
 import AppDialog from "../ui/AppDialog.vue";
+import HelpTooltip from "../ui/HelpTooltip.vue";
 
 const props = defineProps<{ currency: string }>();
 const emit = defineEmits<{ apply: [catalog: BillingCatalog] }>();
@@ -36,15 +37,15 @@ function apply() {
 
 <template>
   <button type="button" class="rounded-lg border border-slate-200 px-3 py-1.5 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" @click="open = true">获取模型</button>
-  <AppDialog v-model:open="open" title="获取模型与单价" max-width="max-w-3xl">
+  <AppDialog v-model:open="open" title="获取模型与单价" description="选择模型连接，获取模型价格并添加到费率配置。" max-width="max-w-3xl">
     <div class="space-y-4 text-sm">
-      <p class="text-xs leading-5 text-slate-500">使用已保存的模型连接。服务商价格优先，LiteLLM 公开参考价补齐；公开价格可能与中转实际收费不同。应用后仍需保存费率配置。</p>
       <div class="flex flex-wrap gap-2">
         <label class="flex items-center gap-2">模型连接
           <select v-model="kind" :disabled="loading" class="rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950" @change="catalog = null; selected = []">
             <option value="agent">Agent</option><option value="vision">视觉</option><option value="audit">审核（沿用现有回退规则）</option>
           </select>
         </label>
+        <HelpTooltip label="模型价格来源说明" text="使用已保存的模型连接，优先读取服务商价格，缺失时补充公开参考价。实际收费以服务商为准，添加后需保存费率配置。" />
         <button type="button" :disabled="loading" class="rounded-lg bg-slate-900 px-3 py-2 text-white disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950" @click="fetchModels">{{ loading ? '获取中…' : '获取模型及单价' }}</button>
       </div>
       <template v-if="catalog">

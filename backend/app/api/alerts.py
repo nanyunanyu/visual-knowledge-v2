@@ -3,6 +3,8 @@ from fastapi import APIRouter
 
 from ..notifications import smtp as email_svc
 from ..alerts import service as alert_svc
+from ..alerts.contracts import ProductionAlertSettings
+from ..alerts.rules_settings import rules_settings, save_rules_settings
 from ..billing.catalog import BillingModelsInput, billing_models
 from ..billing.settings import BillingSettingsInput, billing_settings, save_billing_settings
 from ..errors import BusinessError
@@ -25,6 +27,16 @@ def acknowledge_production_alert(alert_id: int):
 @router.get("/alerts/email-settings")
 def get_alert_email_settings():
     return email_svc.email_settings()
+
+
+@router.get("/alerts/rules-settings", response_model=ProductionAlertSettings)
+def get_production_rules_settings():
+    return rules_settings()
+
+
+@router.put("/alerts/rules-settings", response_model=ProductionAlertSettings)
+def put_production_rules_settings(payload: ProductionAlertSettings):
+    return save_rules_settings(payload)
 
 
 @router.put("/alerts/email-settings")

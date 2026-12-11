@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -48,3 +49,52 @@ def test_billing_endpoints_share_settings_and_preserve_price_source(isolated_env
     assert client.post("/api/v1/settings/billing", json={"currency": "USD", "rates": []}).status_code == 200
     assert client.get("/api/v1/alerts/billing-settings").json()["rates"] == []
     assert client.post("/api/v1/alerts/billing-models", json={"kind": "unsupported"}).status_code == 422
+
+
+def test_production_rules_defaults_and_persistence_are_independent(isolated_env):
+    client = TestClient(app)
+    billing_before = client.get("/api/v1/alerts/billing-settings").json()
+    email_before = client.get("/api/v1/alerts/email-settings").json()
+    defaults = client.get("/api/v1/alerts/rules-settings")
+    assert defaults.status_code == 200
+    assert defaults.json() == {
+        "no_ingest_enabled": True, "no_ingest_hours": 3,
+        "token_without_ingest_enabled": True, "token_without_ingest_threshold": 500_000,
+    }
+    payload = {
+        "no_ingest_enabled": False, "no_ingest_hours": 6,
+        "token_without_ingest_enabled": True, "token_without_ingest_threshold": 1_000_000_000_000,
+    }
+    saved = client.put("/api/v1/alerts/rules-settings", json=payload)
+    assert saved.status_code == 200
+    assert saved.json() == payload
+    assert client.get("/api/v1/alerts/rules-settings").json() == payload
+    assert client.get("/api/v1/alerts/billing-settings").json() == billing_before
+    assert client.get("/api/v1/alerts/email-settings").json() == email_before
+    assert client.get("/api/v1/alerts").json()["items"] == []
+
+
+def test_production_rules_reject_invalid_values_without_overwriting_settings(isolated_env):
+    client = TestClient(app)
+    defaults = client.get("/api/v1/alerts/rules-settings").json()
+    for field, values in (
+        ("no_ingest_hours", [0, -1, 721, 1.5, 3.0, "3", True, None]),
+        ("token_without_ingest_threshold", [0, -1, 1_000_000_000_001, 1.5, "500000", True, None]),
+        ("no_ingest_enabled", ["false", 0, None]),
+        ("token_without_ingest_enabled", ["true", 1, None]),
+        ("unknown_field", [True]),
+    ):
+        for value in values:
+            response = client.put("/api/v1/alerts/rules-settings", json={**defaults, field: value})
+            assert response.status_code == 422, (field, value, response.json())
+    assert client.get("/api/v1/alerts/rules-settings").json() == defaults
+
+
+@pytest.mark.parametrize("hours,tokens", [(1, 1), (720, 1_000_000_000_000)])
+def test_production_rules_accept_threshold_limits(isolated_env, hours, tokens):
+    response = TestClient(app).put("/api/v1/alerts/rules-settings", json={
+        "no_ingest_hours": hours, "token_without_ingest_threshold": tokens,
+    })
+    assert response.status_code == 200
+    assert response.json()["no_ingest_hours"] == hours
+    assert response.json()["token_without_ingest_threshold"] == tokens

@@ -1,7 +1,13 @@
-/** Typed contracts for billing and usage reports; shared transport remains in api.ts. */
+/** Typed contracts for production rules, billing and usage reports. */
 import { api } from "../api";
 
 export type ProfileKind = "agent" | "vision" | "audit";
+export interface ProductionAlertSettings {
+  no_ingest_enabled: boolean;
+  no_ingest_hours: number;
+  token_without_ingest_enabled: boolean;
+  token_without_ingest_threshold: number;
+}
 export interface ModelRate {
   provider: string;
   model: string;
@@ -41,6 +47,8 @@ export interface UsageReportSettings {
 function json(method: string, body: unknown): RequestInit {
   return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
+export const getProductionAlertSettings = () => api<ProductionAlertSettings>("/alerts/rules-settings");
+export const saveProductionAlertSettings = (value: ProductionAlertSettings) => api<ProductionAlertSettings>("/alerts/rules-settings", json("PUT", value));
 export const getBillingSettings = () => api<BillingSettings>("/alerts/billing-settings");
 export const saveBillingSettings = (value: BillingSettings) => api<BillingSettings>("/alerts/billing-settings", json("PUT", value));
 export const fetchBillingModels = (kind: ProfileKind) => api<BillingCatalog>("/alerts/billing-models", json("POST", { kind }));

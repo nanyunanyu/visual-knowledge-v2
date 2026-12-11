@@ -3,6 +3,7 @@ import { onMounted, ref } from "vue";
 import { toast } from "../../api";
 import { getBillingSettings, saveBillingSettings, type BillingSettings, type ModelRate, type BillingCatalog } from "../../api/alerts";
 import BillingModelPicker from "./BillingModelPicker.vue";
+import HelpTooltip from "../ui/HelpTooltip.vue";
 
 type RateDraft = Omit<ModelRate, "input_price_per_million" | "output_price_per_million" | "cache_read_price_per_million"> & { input_price_per_million: number | null | ""; output_price_per_million: number | null | ""; cache_read_price_per_million: number | null | "" };
 type BillingDraft = Omit<BillingSettings, "rates" | "daily_budget" | "monthly_budget"> & { rates: RateDraft[]; daily_budget: number | null | ""; monthly_budget: number | null | "" };
@@ -70,32 +71,30 @@ onMounted(load);
 <template>
   <section class="space-y-4 rounded-xl border border-slate-200 bg-white p-5 text-xs dark:border-slate-800 dark:bg-slate-900">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div><h2 class="text-sm font-semibold">Token 费率与预算预警</h2><p class="mt-1 text-slate-500">按服务商 API 地址和模型 ID 匹配，输入／输出／缓存读取单价均按每百万 token 计算；缓存读取价留空时沿用输入价。</p></div>
+      <div class="flex items-center gap-1"><h2 class="text-sm font-semibold">Token 费率与预算预警</h2><HelpTooltip label="费率与预算说明" text="按服务商 API 地址和模型 ID 匹配费率，单价以每百万 token 计算。预算达到 80% 和 100% 时预警；修改费率只影响新调用。" /></div>
       <button type="button" :disabled="loading || loadFailed || saving" class="rounded-lg bg-slate-900 px-3 py-1.5 text-white disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950" @click="save">{{ saving ? '保存中…' : '保存配置' }}</button>
     </div>
     <p v-if="loading" class="text-slate-400">加载配置中…</p>
     <div v-else-if="loadFailed" class="text-rose-600">配置加载失败。<button type="button" class="ml-2 underline" @click="load">重试</button></div>
     <template v-else>
       <div class="grid gap-3 md:grid-cols-3">
-        <label class="space-y-1 text-slate-500">币种<input v-model="form.currency" maxlength="3" placeholder="USD" class="w-full rounded-lg border border-slate-200 px-3 py-2 uppercase dark:border-slate-700 dark:bg-slate-950" @change="currencyChanged" /></label>
+        <div class="space-y-1 text-slate-500"><div class="flex items-center gap-1"><label for="billing-currency">币种</label><HelpTooltip label="账单币种说明" text="更改币种不会换算现有单价，请按目标币种填写。" /></div><input id="billing-currency" v-model="form.currency" maxlength="3" placeholder="USD" class="w-full rounded-lg border border-slate-200 px-3 py-2 uppercase dark:border-slate-700 dark:bg-slate-950" @change="currencyChanged" /></div>
         <label class="space-y-1 text-slate-500">每日预算（留空关闭）<input v-model.number="form.daily_budget" type="number" min="0" step="0.01" class="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950" /></label>
         <label class="space-y-1 text-slate-500">每月预算（留空关闭）<input v-model.number="form.monthly_budget" type="number" min="0" step="0.01" class="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950" /></label>
       </div>
-      <p class="text-slate-400">更改币种不会换算现有价格，请确认输入的单价与目标币种一致。</p>
       <div class="flex flex-wrap items-center justify-between gap-2"><h3 class="font-semibold">模型单价（{{ form.rates.length }}/100）</h3><div class="flex gap-2"><BillingModelPicker :currency="form.currency.toUpperCase()" @apply="apply" /><button type="button" :disabled="form.rates.length >= 100" class="rounded-lg border border-slate-200 px-3 py-1.5 disabled:opacity-50 dark:border-slate-700" @click="form.rates.push(newRate())">手动添加</button></div></div>
-      <p v-if="!form.rates.length" class="rounded-lg border border-dashed border-slate-200 p-4 text-center text-slate-400 dark:border-slate-700">尚未配置费率，模型请求仍会记录 token 用量。</p>
+      <p v-if="!form.rates.length" class="rounded-lg border border-dashed border-slate-200 p-4 text-center text-slate-400 dark:border-slate-700">尚未配置费率</p>
       <div v-for="(rate, index) in form.rates" :key="index" class="space-y-2 rounded-lg border border-slate-100 p-3 dark:border-slate-800">
         <div class="grid gap-2 md:grid-cols-12">
           <label class="space-y-1 md:col-span-3">服务商 API 地址<input v-model="rate.provider" placeholder="https://api.example.com/v1" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
           <label class="space-y-1 md:col-span-2">模型 ID<input v-model="rate.model" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
           <label class="space-y-1 md:col-span-2">输入价／百万 token<input v-model.number="rate.input_price_per_million" type="number" min="0" max="1000000" step="any" placeholder="待填写" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
           <label class="space-y-1 md:col-span-2">输出价／百万 token<input v-model.number="rate.output_price_per_million" type="number" min="0" max="1000000" step="any" placeholder="待填写" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
-          <label class="space-y-1 md:col-span-2">缓存读取价／百万 token<input v-model.number="rate.cache_read_price_per_million" type="number" min="0" max="1000000" step="any" placeholder="沿用输入价" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></label>
+          <div class="space-y-1 md:col-span-2"><div class="flex items-center gap-1"><label :for="`cache-read-price-${index}`">缓存读取价／百万 token</label><HelpTooltip label="缓存读取价说明" text="留空时沿用输入价。缓存读取 token 已包含在输入总量内。" /></div><input :id="`cache-read-price-${index}`" v-model.number="rate.cache_read_price_per_million" type="number" min="0" max="1000000" step="any" placeholder="沿用输入价" class="w-full rounded border border-slate-200 px-2 py-2 dark:border-slate-700 dark:bg-slate-950" @input="manual(rate)" /></div>
           <button type="button" class="self-end rounded border border-rose-200 px-2 py-2 text-rose-600 md:col-span-1 dark:border-rose-900" @click="form.rates.splice(index, 1)">删除</button>
         </div>
-        <p class="text-slate-500">{{ rate.price_source === 'manual' ? '手动配置' : rate.price_source }}{{ rate.reference_price ? ' · 公开参考价，实际收费以服务商为准' : '' }}<span v-if="rate.price_fetched_at"> · {{ new Date(rate.price_fetched_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}（北京时间）</span></p>
+        <p class="flex flex-wrap items-center gap-1 text-slate-500">{{ rate.price_source === 'manual' ? '手动配置' : rate.price_source }}<span v-if="rate.reference_price"> · 参考价</span><HelpTooltip v-if="rate.reference_price || rate.price_fetched_at" label="费率来源说明" :text="[rate.reference_price ? '公开参考价，实际收费以服务商为准。' : '', rate.price_fetched_at ? `获取于 ${new Date(rate.price_fetched_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}（北京时间）。` : ''].join('')" /></p>
       </div>
-      <p class="leading-5 text-slate-400">预算达到 80% 和 100% 时触发预警。历史调用保留当时费率；缺少用量或费率时显示未知／待定价。生产异常规则：单站自上次成功入库后消耗 50 万 token 仍无新增，或监控期间 3 小时未成功入库。</p>
     </template>
   </section>
 </template>

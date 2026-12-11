@@ -3,16 +3,19 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
+from ..billing.settings import billing_settings
+from ..billing.statistics import budget_periods
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import AlertEmailEvent, AppSetting, Asset, CollectionRun, ModelUsage, Site, SystemAlert
+from ..db.models import AlertEmailEvent, AppSetting, ModelUsage, SystemAlert
 from ..errors import BusinessError
-from ..usage import billing_settings, budget_periods
-
-_billing_zone = ZoneInfo("Asia/Shanghai")
+from .contracts import PRODUCTION_RULE_KINDS, ProductionAlertSettings
+from .queries import production_snapshots
+from .rules import no_ingest_rule, token_without_ingest_rule
+from .rules_settings import rules_settings
 
 
 def _queue_email_event(db, alert: SystemAlert, event_type: str) -> None:
@@ -41,6 +44,35 @@ def _resolve_alert(db, fingerprint: str) -> None:
         row.status = "resolved"
         row.resolved_at = utcnow()
         _queue_email_event(db, row, "resolved")
+
+
+def _evaluate_production_rules(db: Session, settings: ProductionAlertSettings, *, now: datetime) -> None:
+    triggered_fingerprints: set[str] = set()
+    for snapshot in production_snapshots(db, now=now):
+        results = (
+            no_ingest_rule(snapshot, settings, now=now),
+            token_without_ingest_rule(snapshot, settings),
+        )
+        for result in results:
+            if result.triggered:
+                triggered_fingerprints.add(result.fingerprint)
+                _alert_upsert(
+                    db, fingerprint=result.fingerprint, kind=result.kind,
+                    title=result.title, detail=result.detail, site_id=result.site_id, severity=result.severity,
+                )
+
+    # Also reconcile disabled rules and deleted/unmonitored sites, but leave
+    # unrelated alert kinds to their own lifecycle owners.
+    open_alerts = db.scalars(
+        select(SystemAlert).where(
+            SystemAlert.kind.in_(PRODUCTION_RULE_KINDS),
+            SystemAlert.site_id != "",
+            SystemAlert.status.in_(("active", "acknowledged")),
+        )
+    ).all()
+    for alert in open_alerts:
+        if alert.fingerprint not in triggered_fingerprints:
+            _resolve_alert(db, alert.fingerprint)
 
 
 def evaluate_alerts() -> None:
@@ -76,36 +108,7 @@ def evaluate_alerts() -> None:
                 else:
                     _resolve_alert(db, fingerprint)
 
-        active_site_ids = set(db.scalars(select(CollectionRun.site_id).where(CollectionRun.status.in_(("queued", "running"))).distinct()).all())
-        usage_site_ids = set(db.scalars(select(ModelUsage.site_id).where(ModelUsage.site_id != "", ModelUsage.usage_known.is_(True)).distinct()).all())
-        monitored_site_ids = active_site_ids | usage_site_ids
-        sites = db.scalars(select(Site).where(Site.deleted_at.is_(None), Site.id.in_(monitored_site_ids))).all() if monitored_site_ids else []
-        live_site_ids = {site.id for site in sites}
-        for site in sites:
-            latest_asset = db.scalar(select(func.max(Asset.created_at)).where(Asset.source_site_id == site.id))
-            anchor = latest_asset or site.created_at
-            consumed = db.scalar(select(func.coalesce(func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens), 0)).where(ModelUsage.site_id == site.id, ModelUsage.created_at >= anchor, ModelUsage.usage_known.is_(True))) or 0
-            token_fp = f"site:{site.id}:token_without_ingest"
-            if int(consumed) >= 500_000:
-                _alert_upsert(db, fingerprint=token_fp, kind="token_without_ingest", title=f"{site.name} 消耗大量 token 但无新增数据", detail=f"上次成功入库后已消耗 {int(consumed):,} tokens，尚无新增入库。", site_id=site.id, severity="critical")
-            else:
-                _resolve_alert(db, token_fp)
-
-            running_started = db.scalar(select(func.min(func.coalesce(CollectionRun.started_at, CollectionRun.created_at))).where(CollectionRun.site_id == site.id, CollectionRun.status.in_(("queued", "running"))))
-            idle_fp = f"site:{site.id}:no_ingest_3h"
-            idle_since = max(running_started, latest_asset) if running_started and latest_asset else running_started
-            if idle_since and now - idle_since >= timedelta(hours=3):
-                since_label = idle_since.astimezone(_billing_zone).strftime("%Y-%m-%d %H:%M")
-                _alert_upsert(db, fingerprint=idle_fp, kind="no_ingest_3h", title=f"{site.name} 已超过 3 小时未成功入库", detail=f"采集任务进行中，自 {since_label}（北京时间）起没有新增入库。", site_id=site.id)
-            else:
-                _resolve_alert(db, idle_fp)
-
-        old_site_alerts = db.scalars(select(SystemAlert).where(SystemAlert.site_id != "", SystemAlert.status.in_(("active", "acknowledged")))).all()
-        for alert in old_site_alerts:
-            if alert.site_id not in live_site_ids:
-                alert.status = "resolved"
-                alert.resolved_at = now
-                _queue_email_event(db, alert, "resolved")
+        _evaluate_production_rules(db, rules_settings(), now=now)
 
 
 def list_alerts(*, limit: int = 100) -> list[dict[str, Any]]:

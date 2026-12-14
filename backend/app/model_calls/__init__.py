@@ -1,0 +1,1 @@
+"""Durable model call inspection."""

@@ -10,6 +10,7 @@ from typing import Any
 from .. import config
 from ..collection import sandbox_client
 from ..errors import BusinessError
+from ..usage import model_call_chain, usage_context
 from . import client as llm_client
 
 
@@ -247,6 +248,7 @@ def _parse_json_answer(raw: str) -> dict[str, Any]:
     return parsed
 
 
+@model_call_chain()
 def run_agent_tool_loop(
     prompt: str,
     *,
@@ -310,7 +312,8 @@ def run_agent_tool_loop(
                 }
             },
         }
-        result = llm_client.responses_request_with_fallback(base, prof["api_key"], f"Agent {schema_name}", body, timeout=180)
+        with usage_context(stage=effective_stage):
+            result = llm_client.responses_request_with_fallback(base, prof["api_key"], f"Agent {schema_name}", body, timeout=180)
         output = result.get("output") or []
         calls = [item for item in output if isinstance(item, dict) and item.get("type") == "function_call"]
         if calls:
@@ -378,7 +381,8 @@ def run_structured_prompt(
             }
         },
     }
-    res = llm_client.responses_request_with_fallback(base, prof["api_key"], f"Agent {schema_name}", body, timeout=120)
+    with usage_context(stage="source_import"):
+        res = llm_client.responses_request_with_fallback(base, prof["api_key"], f"Agent {schema_name}", body, timeout=120)
     ans = llm_client.response_answer(res)
     if not ans:
         raise BusinessError(502, "Agent 未返回结构化结果")

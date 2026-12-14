@@ -16,7 +16,7 @@ from .. import config, constants, jobs, prompts
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Asset, AssetAnnotation, AssetEvent, AssetSourceContext, Site
 from ..errors import BusinessError
-from ..usage import usage_context
+from ..usage import model_call_chain, usage_context
 from ..llm import client as llm_client
 from ..storage import get_storage
 from ..source_context import build_asset_context, model_evaluation, prompt_context, save_context_evaluation
@@ -77,6 +77,7 @@ def _audit_model_settings() -> tuple[str, str, str, str]:
     return config.provider_base_url(eff["effective_base_url"]), eff["_api_key"], eff["effective_model"], eff["effective_reasoning_effort"]
 
 
+@model_call_chain()
 def _call_vision_responses(
     base: str,
     api_key: str,
@@ -368,6 +369,7 @@ def _run_screening_encoded(
         raise BusinessError(502, f"视觉初筛返回异常：{exc}") from exc
 
 
+@model_call_chain()
 def _run_screening_with_fallback(
     encoded: str,
     context: dict[str, Any],
@@ -418,6 +420,7 @@ def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str,
     )
 
 
+@model_call_chain()
 def _run_generation_encoded(
     encoded: str,
     context: dict[str, Any],

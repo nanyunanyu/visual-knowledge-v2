@@ -84,7 +84,7 @@ def execute(job_id: str, *, heartbeat: bool = True) -> None:
             with db_session() as db:
                 asset = db.get(Asset, asset_id)
                 site_id = asset.source_site_id or "" if asset else ""
-        with usage_context(site_id=site_id, asset_id=asset_id, stage=job.get("kind") or "job"):
+        with usage_context(site_id=site_id, asset_id=asset_id, stage=job.get("kind") or "job", job_id=job["id"]):
             status, error, result = _dispatch(job)
         repository.finish(job, status=status, result=result, error=error)
     except repository.LeaseLost:

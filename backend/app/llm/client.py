@@ -10,7 +10,6 @@ import socket
 import ssl
 import threading
 import time
-from contextvars import ContextVar
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -22,13 +21,11 @@ from pydantic import BaseModel, Field
 from .. import config, constants
 from ..errors import BusinessError
 from ..jobs import repository as job_repo
-from ..usage import record_model_request, usage_context
+from ..usage import begin_model_call, finish_model_call, model_call_chain, usage_context
 
 
 _ENDPOINT_PREFERENCE: dict[tuple[str, str], str] = {}
 _ENDPOINT_PREFERENCE_LOCK = threading.Lock()
-_DEFER_FAILURE_RECORDING: ContextVar[bool] = ContextVar("defer_failure_recording", default=False)
-_DEFER_OPTIONAL_STRIP: ContextVar[bool] = ContextVar("defer_optional_strip", default=False)
 
 _UNSUPPORTED_RESPONSES_RE = re.compile(
     r"(?:not\s+implemented|unimplemented|does\s+not\s+support\s+responses|unsupported\s+endpoint|unknown\s+endpoint|invalid\s+url|no\s+route|messages\s+is\s+required)",
@@ -68,14 +65,6 @@ def _extract_http_error_info(exc: BusinessError) -> tuple[int | None, str]:
         if match:
             code = int(match.group(1))
     return code, detail
-
-
-def _should_defer_failure(code: int | None, detail: str) -> bool:
-    if _DEFER_FAILURE_RECORDING.get() and _is_responses_unsupported_error(code, detail):
-        return True
-    if _DEFER_OPTIONAL_STRIP.get() and code in {400, 422}:
-        return any(pattern.search(detail) for _, pattern in _OPTIONAL_CHAT_STRIP_FIELDS)
-    return False
 
 
 def _verified_tls_context() -> ssl.SSLContext:
@@ -289,6 +278,7 @@ def normalized_usage(usage: Any) -> dict[str, int]:
     }
 
 
+@model_call_chain()
 def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] | None = None, *, timeout: int = 120) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json, text/event-stream"}
     data = None
@@ -296,53 +286,57 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
     req = Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
+    call_id = begin_model_call(provider=_usage_provider(url), model=str(body.get("model") or ""), endpoint=url, action=action, request_payload=body, secrets=(api_key,)) if body is not None else None
+    started = time.monotonic()
+    raw = ""
+    parsed: dict[str, Any] = {}
+    http_status = None
     try:
-        job_repo.before_external_call()
-        with _open_url(req, timeout) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            raw = resp.read().decode("utf-8", errors="replace")
-    except HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
         try:
-            detail = json.loads(err_body).get("error", {}).get("message") or err_body[:300]
-        except Exception:
-            detail = err_body[:300] or str(exc)
-        if body is not None and not _should_defer_failure(exc.code, detail):
-            record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
-        raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP {exc.code}）：{detail}")) from exc
-    except OSError as exc:
-        if body is not None:
-            record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
-        raise _provider_conn_error(action, exc) from exc
-
-    if "text/event-stream" in ctype or raw.lstrip().startswith("data:") or "\ndata:" in raw:
-        try:
-            if url.endswith("/responses"):
-                parsed = _response_from_stream(raw, action)
-            else:
-                parsed = _completion_from_stream(raw, action)
-        except BusinessError as exc:
-            if body is not None and not _should_defer_failure(500, str(exc.detail)):
-                record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
-            raise
-    else:
-        try:
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                raise ValueError
-        except ValueError as exc:
-            if body is not None:
-                record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
-            raise BusinessError(502, f"{action}失败：模型返回非 JSON 内容") from exc
-        if isinstance(parsed.get("error"), dict):
-            err = parsed["error"]
-            detail = str(err.get("message") or err.get("code") or "模型返回错误")
-            if body is not None and not _should_defer_failure(500, detail):
-                record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=None, status="failed")
-            raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP 500）：{detail}"))
-    if body is not None:
-        request_status = "failed" if parsed.get("status") in {"failed", "cancelled", "incomplete"} else "succeeded"
-        record_model_request(provider=_usage_provider(url), model=str(body.get("model") or ""), usage=parsed.get("usage"), status=request_status)
+            # The durable started row must exist before lease fencing and before
+            # any outbound network activity, so even a lost lease is auditable.
+            job_repo.before_external_call()
+            with _open_url(req, timeout) as resp:
+                http_status = getattr(resp, "status", 200)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw = resp.read().decode("utf-8", errors="replace")
+        except HTTPError as exc:
+            http_status = exc.code
+            raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            try:
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    parsed = {"error_response": parsed}
+                detail = parsed.get("error", {}).get("message") or raw[:300]
+            except Exception:
+                parsed = {"error_response": raw[:3000]}
+                detail = raw[:300] or str(exc)
+            raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP {exc.code}）：{detail}")) from exc
+        except OSError as exc:
+            raise _provider_conn_error(action, exc) from exc
+        if "text/event-stream" in ctype or raw.lstrip().startswith("data:") or "\ndata:" in raw:
+            parsed = _response_from_stream(raw, action) if url.endswith("/responses") else _completion_from_stream(raw, action)
+        else:
+            try:
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise ValueError
+            except ValueError as exc:
+                raise BusinessError(502, f"{action}失败：模型返回非 JSON 内容") from exc
+            if isinstance(parsed.get("error"), dict):
+                err = parsed["error"]
+                detail = str(err.get("message") or err.get("code") or "模型返回错误")
+                raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP 500）：{detail}"))
+    except BaseException as exc:
+        if call_id is not None:
+            status = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit, job_repo.LeaseLost)) else "failed"
+            cause = exc.__cause__
+            error_type = type(getattr(cause, "reason", None) or cause or exc).__name__
+            finish_model_call(call_id, status=status, raw_response=raw, response_payload=parsed, usage=parsed.get("usage") if isinstance(parsed, dict) else None, http_status=http_status, error_type=error_type, error_detail=str(getattr(exc, "detail", exc)), duration_ms=int((time.monotonic() - started) * 1000), secrets=(api_key,))
+        raise
+    if call_id is not None:
+        status = {"failed": "failed", "cancelled": "interrupted", "incomplete": "incomplete"}.get(str(parsed.get("status")), "succeeded")
+        finish_model_call(call_id, status=status, raw_response=raw, response_payload=parsed, usage=parsed.get("usage"), http_status=http_status, duration_ms=int((time.monotonic() - started) * 1000), secrets=(api_key,))
     return parsed
 
 
@@ -515,8 +509,6 @@ def _call_chat_completions_with_fallback(
     chat_body = _responses_body_to_chat_body(body)
     url = base + "/chat/completions"
     for _ in range(len(_OPTIONAL_CHAT_STRIP_FIELDS) + 1):
-        has_optional = any(field in chat_body for field, _ in _OPTIONAL_CHAT_STRIP_FIELDS)
-        token = _DEFER_OPTIONAL_STRIP.set(has_optional)
         try:
             res = provider_request(url, api_key, action, chat_body, timeout=timeout)
             return _normalize_chat_response(res)
@@ -531,11 +523,10 @@ def _call_chat_completions_with_fallback(
                         break
             if not stripped:
                 raise
-        finally:
-            _DEFER_OPTIONAL_STRIP.reset(token)
     raise BusinessError(502, f"{action}失败：Chat Completions 参数兼容重试失败")
 
 
+@model_call_chain()
 def responses_request_with_fallback(
     base: str,
     api_key: str,
@@ -559,7 +550,6 @@ def responses_request_with_fallback(
             with _ENDPOINT_PREFERENCE_LOCK:
                 _ENDPOINT_PREFERENCE.pop(cache_key, None)
 
-    token = _DEFER_FAILURE_RECORDING.set(True)
     try:
         res = provider_request(clean_base + "/responses", api_key, action, body, timeout=timeout)
         with _ENDPOINT_PREFERENCE_LOCK:
@@ -569,8 +559,6 @@ def responses_request_with_fallback(
         code, detail = _extract_http_error_info(exc)
         if not _is_responses_unsupported_error(code, detail):
             raise
-    finally:
-        _DEFER_FAILURE_RECORDING.reset(token)
 
     res = _call_chat_completions_with_fallback(clean_base, api_key, action, body, timeout=timeout)
     with _ENDPOINT_PREFERENCE_LOCK:
@@ -664,7 +652,8 @@ def test_model_config(kind: str, payload: ModelTestInput) -> dict[str, Any]:
             "max_output_tokens": 500,
             "reasoning": {"effort": effort or "high"},
         }
-        res = responses_request_with_fallback(base, key, "测试 Agent 模型", body, timeout=45)
+        with usage_context(stage="connection_test_agent"):
+            res = responses_request_with_fallback(base, key, "测试 Agent 模型", body, timeout=45)
         if not response_answer(res):
             raise BusinessError(502, "Agent 模型测试未返回文本内容")
         suffix = "（Chat Completions 兼容）" if res.get("choices") else ""
@@ -690,7 +679,8 @@ def test_model_config(kind: str, payload: ModelTestInput) -> dict[str, Any]:
             }
         ],
     }
-    res = responses_request_with_fallback(base, key, f"测试 {kind} 模型", body, timeout=60)
+    with usage_context(stage=f"connection_test_{kind}"):
+        res = responses_request_with_fallback(base, key, f"测试 {kind} 模型", body, timeout=60)
     if not response_answer(res):
         raise BusinessError(502, f"{kind} 模型测试未返回文本内容")
     suffix = "（Chat Completions 兼容）" if res.get("choices") else ""

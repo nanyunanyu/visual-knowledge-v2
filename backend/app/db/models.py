@@ -304,6 +304,7 @@ class AssetEvent(Base):
 class ModelUsage(Base):
     __tablename__ = "model_usage"
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    model_call_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("model_call_logs.id", ondelete="SET NULL"), nullable=True)
     asset_id: Mapped[str] = mapped_column(Text, default="", nullable=False)
     site_id: Mapped[str] = mapped_column(Text, default="", nullable=False)
     stage: Mapped[str] = mapped_column(Text, default="", nullable=False)
@@ -320,6 +321,43 @@ class ModelUsage(Base):
     currency: Mapped[str] = mapped_column(Text, default="USD", nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ModelCallLog(Base):
+    __tablename__ = "model_call_logs"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    logical_call_id: Mapped[str] = mapped_column(Text, nullable=False)
+    attempt_no: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    parent_call_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    provider: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    endpoint: Mapped[str] = mapped_column(Text, nullable=False)
+    action: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    stage: Mapped[str] = mapped_column(Text, default="unattributed", nullable=False)
+    site_id: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    asset_id: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    job_id: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    status: Mapped[str] = mapped_column(Text, default="started", nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"), nullable=False)
+    response_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"), nullable=False)
+    raw_response: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    error_type: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    error_detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    image_metadata: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"), nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    usage_known: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    input_price_per_million: Mapped[float | None] = mapped_column(Numeric(14, 6), nullable=True)
+    cache_read_price_per_million: Mapped[float | None] = mapped_column(Numeric(14, 6), nullable=True)
+    output_price_per_million: Mapped[float | None] = mapped_column(Numeric(14, 6), nullable=True)
+    cost: Mapped[float | None] = mapped_column(Numeric(18, 8), nullable=True)
+    currency: Mapped[str] = mapped_column(Text, default="USD", nullable=False)
+    search_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
 
 
 class SystemAlert(Base):

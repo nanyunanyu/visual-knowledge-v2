@@ -4,14 +4,16 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 from sqlalchemy import select
 
 from app.db import db_session
 from app.db.models import ModelUsage
+from app.db.models import ModelCallLog
 from app.errors import BusinessError
+from app.jobs.repository import LeaseLost
 from app.llm import agent as llm_agent
 from app.llm import client as llm_client
 from app.vision import service as vision_svc
@@ -90,10 +92,130 @@ def test_audit_model_test_falls_back_on_not_implemented_and_caches_endpoint(
 
     with db_session() as db:
         rows = db.scalars(select(ModelUsage).order_by(ModelUsage.id)).all()
-    assert len(rows) == 2
-    assert all(r.status == "succeeded" for r in rows)
+    assert len(rows) == 3
+    assert [r.status for r in rows] == ["failed", "succeeded", "succeeded"]
     assert all(r.provider == "https://relay.example.com/v1" for r in rows)
-    assert rows[0].input_tokens == 120 and rows[0].output_tokens == 8
+    assert rows[1].input_tokens == 120 and rows[1].output_tokens == 8
+    with db_session() as db:
+        calls = db.scalars(select(ModelCallLog).order_by(ModelCallLog.id)).all()
+    assert len(calls) == 3
+    assert len({call.logical_call_id for call in calls[:2]}) == 1
+    assert calls[0].attempt_no == 1 and calls[1].attempt_no == 2
+    assert calls[0].http_status == 500 and calls[1].http_status == 200
+    assert calls[1].image_metadata
+    assert "base64," not in json.dumps(calls[1].request_payload)
+    assert calls[1].image_metadata[0]["mime_type"] == "image/jpeg"
+    assert calls[1].raw_response.startswith("data:")
+
+
+def test_audit_write_failure_stops_request_before_provider_call(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def fake_open_url(req, timeout: int):
+        seen.append(req.full_url)
+        return _FakeHTTPResponse(b'{"output_text":"unexpected"}')
+
+    def fail_audit(**kwargs):
+        raise RuntimeError("audit database unavailable")
+
+    monkeypatch.setattr(llm_client, "_open_url", fake_open_url)
+    monkeypatch.setattr(llm_client, "begin_model_call", fail_audit)
+
+    with pytest.raises(RuntimeError, match="audit database unavailable"):
+        llm_client.provider_request(
+            "https://relay.example.com/v1/responses",
+            "sk-key",
+            "audit failure test",
+            {"model": "test-model", "input": "hello"},
+        )
+
+    assert seen == []
+
+
+def test_model_catalog_get_is_not_added_to_audit_or_billing(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.db.models import ModelCallLog
+
+    seen: list[str] = []
+
+    def fake_open_url(req, timeout: int):
+        seen.append(req.full_url)
+        assert req.method == "GET"
+        return _FakeHTTPResponse(b'{"data":[{"id":"model-a"}]}')
+
+    monkeypatch.setattr(llm_client, "_open_url", fake_open_url)
+    result = llm_client.list_models(
+        "agent",
+        llm_client.ModelLookupInput(base_url="https://relay.example.com/v1", api_key="sk-key"),
+    )
+
+    assert result == {"models": [{"id": "model-a"}]}
+    assert seen == ["https://relay.example.com/v1/models"]
+    with db_session() as db:
+        assert db.scalar(select(ModelCallLog.id)) is None
+        assert db.scalar(select(ModelUsage.id)) is None
+
+
+def test_connection_and_stream_parse_failures_are_saved(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_connection(req, timeout: int):
+        raise URLError(ConnectionResetError("connection reset"))
+
+    monkeypatch.setattr(llm_client, "_open_url", fail_connection)
+    with pytest.raises(BusinessError, match="连接中断"):
+        llm_client.provider_request("https://relay.example.com/v1/responses", "sk-key", "连接错误测试", {"model": "audit-model", "input": "hello"})
+
+    def malformed_stream(req, timeout: int):
+        return _FakeHTTPResponse(b'data: {"type":"response.created"}\n\n', content_type="text/event-stream")
+
+    monkeypatch.setattr(llm_client, "_open_url", malformed_stream)
+    with pytest.raises(BusinessError, match="未返回可用文本内容"):
+        llm_client.provider_request("https://relay.example.com/v1/responses", "sk-key", "流解析错误测试", {"model": "audit-model", "input": "hello", "stream": True})
+
+    with db_session() as db:
+        rows = db.scalars(select(ModelCallLog).order_by(ModelCallLog.id)).all()
+    assert [row.status for row in rows] == ["failed", "failed"]
+    assert rows[0].error_type == "ConnectionResetError"
+    assert "模型连接中断" in rows[0].error_detail
+    assert "response.created" in rows[1].raw_response
+    assert "可用文本内容" in rows[1].error_detail
+
+
+def test_http_error_body_is_saved_and_lease_loss_is_recorded_before_no_request(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def provider_error(req, timeout: int):
+        raise _http_error(req.full_url, 429, "rate limit; provider trace 123")
+
+    monkeypatch.setattr(llm_client, "_open_url", provider_error)
+    with pytest.raises(BusinessError, match="HTTP 429"):
+        llm_client.provider_request("https://relay.example.com/v1/responses", "sk-key", "HTTP 错误测试", {"model": "audit-model", "input": "hello"})
+
+    requested: list[str] = []
+
+    def must_not_request(req, timeout: int):
+        requested.append(req.full_url)
+        return _FakeHTTPResponse(b'{"output_text":"unexpected"}')
+
+    def lose_lease():
+        raise LeaseLost("lease lost")
+
+    monkeypatch.setattr(llm_client, "_open_url", must_not_request)
+    monkeypatch.setattr(llm_client.job_repo, "before_external_call", lose_lease)
+    with pytest.raises(LeaseLost):
+        llm_client.provider_request("https://relay.example.com/v1/responses", "sk-key", "租约丢失测试", {"model": "audit-model", "input": "hello"})
+
+    assert requested == []
+    with db_session() as db:
+        rows = db.scalars(select(ModelCallLog).order_by(ModelCallLog.id)).all()
+    assert rows[0].status == "failed" and rows[0].http_status == 429
+    assert "rate limit" in rows[0].response_payload["error"]["message"]
+    assert rows[1].status == "interrupted" and rows[1].error_type == "LeaseLost"
 
 
 def test_chat_fallback_strips_unsupported_reasoning_effort_and_stream_options(
@@ -146,7 +268,12 @@ def test_chat_fallback_strips_unsupported_reasoning_effort_and_stream_options(
 
     with db_session() as db:
         rows = db.scalars(select(ModelUsage)).all()
-    assert len(rows) == 1 and rows[0].status == "succeeded"
+        calls = db.scalars(select(ModelCallLog).order_by(ModelCallLog.id)).all()
+    assert len(rows) == 4 and [row.status for row in rows] == ["failed", "failed", "failed", "succeeded"]
+    assert len(calls) == 4
+    assert len({call.logical_call_id for call in calls}) == 1
+    assert [call.attempt_no for call in calls] == [1, 2, 3, 4]
+    assert [call.status for call in calls] == ["failed", "failed", "failed", "succeeded"]
 
 
 def test_non_unsupported_error_does_not_fall_back(

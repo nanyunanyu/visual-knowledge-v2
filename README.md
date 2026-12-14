@@ -87,6 +87,14 @@ npm run build
 ```
 
 
+## 模型调用记录
+
+左侧 **模型调用记录（/model-calls）** 页面提供服务端分页检索，可按时间、服务商、模型、阶段、状态和站点筛选，并搜索提示词、请求参数、模型响应及错误。详情抽屉展示完整请求和响应、图片元数据以及同一逻辑调用下的重试和接口回退链；正文默认折叠。连接测试和所有实际推理尝试均记录，单纯的 `GET /models` 不记录。
+
+每次推理请求会先将 `started` 记录及关联的 `model_usage` 账单行持久化，再发出外部请求；数据库不可写时本次模型请求会失败关闭。进程退出前未完成的请求保留为进行中记录。Base64 图片字节、认证头和密钥不会保存，图片记录 MIME、大小、SHA-256 和可用的资产关联。记录永久保留。兼容性探测与参数回退各算一次实际调用，Token 和费用只按服务商返回的已知用量计算。迁移会把现有 `model_usage` 转为历史摘要记录，因此旧调用可在此页面查询其模型、阶段、状态、Token 和费用；旧记录没有保存提示词、响应、耗时或 HTTP 状态，无法追溯补录。
+
+迁移 `0008_model_call_logs` 创建调用审计表和筛选索引，并把新账单记录关联到审计记录；部署时按常规先运行迁移再启动服务。
+
 ## 费率、预算与定时用量汇总
 
 在 **生产预警（/alerts）** 页面配置“生产异常规则配置”、“Token 费率与预算预警”和“定时用量汇总”。仪表盘的费率入口也指向此页；系统设置页仅保留模型、采集策略和提示词等配置。
@@ -128,7 +136,7 @@ docker compose run --rm migrations
 docker compose up -d api collector vision maintenance notifications beat frontend
 ```
 
-迁移 0004_usage_reports 新增汇总投递表及其索引；迁移 0005_cached_token_billing 增加缓存读取 token 与价格快照字段。两者均保留已有费率、SMTP 密码密文和历史调用费用。无需新增环境变量。运行定时汇总需要 maintenance、beat、notifications 三个服务在线。
+迁移 0004_usage_reports 新增汇总投递表及其索引；迁移 0005_cached_token_billing 增加缓存读取 token 与价格快照字段；迁移 0008_model_call_logs 新增模型调用审计记录。两者均保留已有费率、SMTP 密码密文和历史调用费用。无需新增环境变量。运行定时汇总需要 maintenance、beat、notifications 三个服务在线。
 
 ### 模块及文件清单
 

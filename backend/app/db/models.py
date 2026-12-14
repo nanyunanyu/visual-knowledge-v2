@@ -449,6 +449,17 @@ class AiBatchJob(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class AiBatchItem(Base):
+    __tablename__ = "ai_batch_items"
+    batch_id: Mapped[str] = mapped_column(Text, ForeignKey("ai_batch_jobs.id", ondelete="CASCADE"), primary_key=True)
+    asset_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    status: Mapped[str] = mapped_column(Text, default="queued", nullable=False)
+    result_state: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
 class Job(Base):
     __tablename__ = "jobs"
     __table_args__ = (

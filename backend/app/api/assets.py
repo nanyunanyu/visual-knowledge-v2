@@ -124,16 +124,6 @@ def trigger_bulk_ai(payload: vision_svc.AiBatchInput):
     return vision_svc.submit_bulk_ai(payload)
 
 
-@router.get("/assets/ai/jobs")
-def list_ai_jobs():
-    return {"items": vision_svc.list_ai_batches()}
-
-
-@router.post("/assets/ai/jobs/{ai_batch_id}/cancel")
-def cancel_ai_job(ai_batch_id: str):
-    return vision_svc.cancel_ai_batch(ai_batch_id)
-
-
 @router.post("/vision/analyze-image")
 async def analyze_image_stateless(
     file: UploadFile = File(...),

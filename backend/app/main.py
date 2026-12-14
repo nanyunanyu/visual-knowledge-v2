@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import config, constants, jobs
-from .api import alerts, assets, auth, batches, collection, overview, settings, sites
+from .api import ai_batches, alerts, assets, auth, batches, collection, overview, settings, sites
 from .errors import BusinessError
 
 
@@ -36,6 +36,7 @@ def create_app() -> FastAPI:
     application.include_router(sites.router)
     application.include_router(collection.router)
     application.include_router(assets.router)
+    application.include_router(ai_batches.router)
     application.include_router(batches.router)
     application.include_router(settings.router)
     return application

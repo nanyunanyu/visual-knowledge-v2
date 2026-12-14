@@ -5,6 +5,7 @@ import SiteDetailView from "./views/SiteDetailView.vue";
 import DiscoveryView from "./views/DiscoveryView.vue";
 import ReviewView from "./views/ReviewView.vue";
 import AssetDetailView from "./views/AssetDetailView.vue";
+import AiBatchDetailView from "./views/AiBatchDetailView.vue";
 import DeliveriesView from "./views/DeliveriesView.vue";
 import SettingsView from "./views/SettingsView.vue";
 import AlertsView from "./views/AlertsView.vue";
@@ -17,6 +18,7 @@ export const router = createRouter({
     { path: "/sites/:id", component: SiteDetailView, meta: { title: "站点详情" } },
     { path: "/discovery", component: DiscoveryView, meta: { title: "探索与导入" } },
     { path: "/review", component: ReviewView, meta: { title: "图文加工与审核" } },
+    { path: "/review/ai-jobs/:id", component: AiBatchDetailView, meta: { title: "批量 AI 任务详情" } },
     { path: "/review/:id", component: AssetDetailView, meta: { title: "单图精审" } },
     { path: "/quality", component: ReviewView, props: { qualityOnly: true }, meta: { title: "质量门禁" } },
     { path: "/quality/:id", component: AssetDetailView, props: { qualityOnly: true }, meta: { title: "质量门禁确认" } },

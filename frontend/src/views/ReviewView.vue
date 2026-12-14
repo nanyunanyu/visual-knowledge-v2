@@ -6,6 +6,7 @@ import { AI_STATE_META, api, AUDIT_STATUS_META, toast, type Data } from "../api"
 import AppDialog from "../components/ui/AppDialog.vue";
 import DataTableContainer from "../components/ui/DataTableContainer.vue";
 import StatusBadge from "../components/ui/StatusBadge.vue";
+import AiBatchHistory from "../components/ai/AiBatchHistory.vue";
 
 const props = defineProps<{ qualityOnly?: boolean }>();
 const route = useRoute();
@@ -47,6 +48,7 @@ const selectedIds = ref<Set<string>>(new Set());
 
 const assignOpen = ref(false);
 const targetBatchId = ref("");
+const aiHistoryRefresh = ref(0);
 
 let pollTimer: number | undefined;
 let loadVersion = 0;
@@ -112,7 +114,7 @@ async function load(background = false) {
       limit: String(pageSize.value),
       offset: String((page.value - 1) * pageSize.value),
     });
-    const [res, jobsRes] = await Promise.all([api<Data>(`/assets?${params}`), api<{ items: Data[] }>("/assets/ai/jobs")]);
+    const [res, jobsRes] = await Promise.all([api<Data>(`/assets?${params}`), api<{ items: Data[] }>("/assets/ai/jobs?limit=100")]);
     if (version !== loadVersion) return;
     const lastPage = Math.max(1, Math.ceil(res.total / pageSize.value));
     if (page.value > lastPage) {
@@ -161,6 +163,7 @@ async function runBulkAi(mode: "pipeline" | "audit", useSelection: boolean) {
     });
     toast.success(`已提交 ${res.total} 张图片到 AI 队列`);
     selectedIds.value = new Set();
+    aiHistoryRefresh.value += 1;
     await load(true);
   } catch (e) {
     toast.error((e as Error).message);
@@ -268,6 +271,8 @@ onUnmounted(() => {
         停止任务
       </button>
     </div>
+
+    <AiBatchHistory v-if="!qualityOnly" :refresh-token="aiHistoryRefresh" />
 
     <!-- Filter Bar -->
     <div class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900">

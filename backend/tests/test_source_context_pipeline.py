@@ -14,7 +14,7 @@ from app.assets.quality import inspect_image
 from app.assets.service import AssetEditInput, AssetFilters, edit_annotation, get_asset_detail, list_assets
 from app.collection.ingest import ingest_item_bytes
 from app.db import db_session, engine
-from app.db.models import Asset, AssetAnnotation, AssetEvent, AssetSourceContext, CollectionRun, Site, SiteScope
+from app.db.models import AiBatchItem, Asset, AssetAnnotation, AssetEvent, AssetSourceContext, CollectionRun, Site, SiteScope
 from app.sites.service import SiteCreateInput, create_site
 from app.source_context import build_asset_context
 from app.vision import service as vision
@@ -395,5 +395,9 @@ def test_stateless_analyze_image_bytes_fallback_and_bulk_filters(isolated_env: P
     monkeypatch.setattr(vision.jobs, "submit", lambda *a, **kw: "job-test")
     b1 = vision.submit_bulk_ai(vision.AiBatchInput(mode="pipeline", subfield="化学", ai_stage_state="unrelated"))
     assert b1["total"] == 1
+    with db_session() as db:
+        assert db.query(AiBatchItem).filter_by(batch_id=b1["ai_batch_id"], asset_id=asset_unrel).one().status == "queued"
     b2 = vision.submit_bulk_ai(vision.AiBatchInput(mode="pipeline", subfield="物理学", ai_stage_state="failed"))
     assert b2["total"] == 1
+    with db_session() as db:
+        assert db.query(AiBatchItem).filter_by(batch_id=b2["ai_batch_id"], asset_id=asset_fail).one().status == "queued"

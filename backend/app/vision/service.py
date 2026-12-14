@@ -8,20 +8,20 @@ import json
 import re
 import time
 from typing import Any, Literal
-from uuid import uuid4
 
 from PIL import Image
-from pydantic import BaseModel, Field
 from sqlalchemy import case, select, update
 
 from .. import config, constants, jobs, prompts
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import AiBatchJob, Asset, AssetAnnotation, AssetEvent, AssetSourceContext, Site
+from ..db.models import Asset, AssetAnnotation, AssetEvent, AssetSourceContext, Site
 from ..errors import BusinessError
 from ..usage import usage_context
 from ..llm import client as llm_client
 from ..storage import get_storage
 from ..source_context import build_asset_context, model_evaluation, prompt_context, save_context_evaluation
+from . import batches as batch_jobs
+from .batches import AiBatchInput
 
 
 class _DraftProblem(Exception):
@@ -852,17 +852,6 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
     return {"asset_id": asset_id, "ai_stage_state": final_state, "applied": apply_direct, "audit_summary": audit_res["summary"]}
 
 
-class AiBatchInput(BaseModel):
-    mode: Literal["pipeline", "generate", "audit"] = "pipeline"
-    asset_ids: list[str] | None = Field(default=None, max_length=1000)
-    site_id: str = ""
-    delivery_batch_id: str = ""
-    discipline: str = ""
-    subfield: str = ""
-    ai_stage_state: str = ""
-    limit: int = Field(default=500, ge=1, le=2000)
-
-
 def submit_single_asset_ai(asset_id: str, mode: Literal["pipeline", "generate", "audit"] = "pipeline") -> dict[str, Any]:
     _vision_model_settings()
     _audit_model_settings()
@@ -881,89 +870,18 @@ def submit_single_asset_ai(asset_id: str, mode: Literal["pipeline", "generate", 
 
 
 def submit_bulk_ai(payload: AiBatchInput) -> dict[str, Any]:
-    _vision_model_settings()
-    _audit_model_settings()
-    with db_session() as db:
-        advisory_lock(db, "ai-batch-submit")
-        stmt = select(Asset.id).join(AssetAnnotation, AssetAnnotation.asset_id == Asset.id).where(
-            Asset.quality != "reject",
-            AssetAnnotation.active_job_id.is_(None),
-        )
-        if payload.asset_ids:
-            stmt = stmt.where(Asset.id.in_(payload.asset_ids))
-        else:
-            if payload.site_id:
-                stmt = stmt.where(Asset.source_site_id == payload.site_id)
-            if payload.delivery_batch_id:
-                stmt = stmt.where(Asset.delivery_batch_id == payload.delivery_batch_id)
-            if payload.discipline:
-                stmt = stmt.where(AssetAnnotation.discipline == payload.discipline)
-            if payload.subfield:
-                stmt = stmt.where(AssetAnnotation.subfield == payload.subfield)
-            if payload.ai_stage_state:
-                if payload.ai_stage_state == "failed":
-                    stmt = stmt.where(AssetAnnotation.ai_stage_state.in_(("recognition_failed", "generation_failed", "audit_failed")))
-                else:
-                    stmt = stmt.where(AssetAnnotation.ai_stage_state == payload.ai_stage_state)
-            elif payload.mode in {"pipeline", "generate"}:
-                stmt = stmt.where(
-                    AssetAnnotation.ai_stage_state.in_(("raw_collected", "recognition_pending", "recognition_failed", "generation_failed", "audit_failed")),
-                    AssetAnnotation.edited_by_human.is_(False),
-                )
-            else:
-                stmt = stmt.where(AssetAnnotation.knowledge_point != "待生成")
-
-        ids = list(db.scalars(stmt.order_by(Asset.created_at.desc()).limit(payload.limit)).all())
-        if not ids:
-            raise BusinessError(409, "当前筛选下没有可提交 AI 处理的资产")
-
-        batch_job_id = str(uuid4())
-        db.add(AiBatchJob(id=batch_job_id, mode=payload.mode, status="running", site_id=payload.site_id or None, total=len(ids)))
-        job_id = jobs.submit(
-            db,
-            "vision_batch",
-            scope=f"ai-batch:{batch_job_id}",
-            site_id=payload.site_id or None,
-            total=len(ids),
-            payload={"ai_batch_id": batch_job_id, "asset_ids": ids, "mode": payload.mode},
-        )
-        return {"ai_batch_id": batch_job_id, "job_id": job_id, "total": len(ids), "status": "running"}
+    return batch_jobs.submit_bulk_ai(
+        payload,
+        validate_settings=lambda: (_vision_model_settings(), _audit_model_settings()),
+    )
 
 
 def cancel_ai_batch(ai_batch_id: str) -> dict[str, Any]:
-    with db_session() as db:
-        bj = db.get(AiBatchJob, ai_batch_id)
-        if not bj:
-            raise BusinessError(404, "批量 AI 任务不存在")
-        if bj.status in {"queued", "running"}:
-            bj.status = "cancelled"
-            bj.updated_at = utcnow()
-        return {"ok": True, "status": bj.status}
+    return batch_jobs.cancel_ai_batch(ai_batch_id)
 
 
-def list_ai_batches(limit: int = 20) -> list[dict[str, Any]]:
-    with db_session() as db:
-        rows = db.scalars(select(AiBatchJob).order_by(AiBatchJob.created_at.desc()).limit(limit)).all()
-        return [
-            {
-                "id": r.id,
-                "mode": r.mode,
-                "status": r.status,
-                "site_id": r.site_id,
-                "total": r.total,
-                "processed": r.processed,
-                "succeeded": r.succeeded,
-                "unrelated": r.unrelated,
-                "uncertain": r.uncertain,
-                "audit_passed": r.audit_passed,
-                "audit_blocked": r.audit_blocked,
-                "failed": r.failed,
-                "skipped": r.skipped,
-                "error": r.error,
-                "created_at": r.created_at.isoformat(),
-            }
-            for r in rows
-        ]
+def list_ai_batches(limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    return batch_jobs.list_ai_batches(limit=limit, offset=offset)
 
 
 def _handle_vision_single(job: dict[str, Any]):
@@ -971,48 +889,6 @@ def _handle_vision_single(job: dict[str, Any]):
     res = process_asset_pipeline(job["asset_id"], mode=mode, job_id=job["id"])
     jobs.progress(1)
     return "completed", "", res
-
-
-def _handle_vision_batch(job: dict[str, Any]):
-    ai_batch_id = job["payload"]["ai_batch_id"]
-    asset_ids = job["payload"]["asset_ids"]
-    mode = job["payload"].get("mode", "pipeline")
-    for idx, aid in enumerate(asset_ids, 1):
-        with db_session() as db:
-            bj = db.get(AiBatchJob, ai_batch_id)
-            if not bj or bj.status == "cancelled":
-                return "cancelled", "已停止批量 AI 任务", None
-        outcome_col = "skipped"
-        extra_passed = False
-        try:
-            res = process_asset_pipeline(aid, mode=mode, job_id=job["id"])
-            st = res.get("ai_stage_state") or res.get("audit_status")
-            if st in {"unrelated", "uncertain"}:
-                outcome_col = st
-            elif st in {"audit_passed", "passed"}:
-                outcome_col = "succeeded"
-                extra_passed = True
-            elif st in {"audit_blocked", "blocked"}:
-                outcome_col = "audit_blocked"
-            else:
-                outcome_col = "succeeded"
-        except Exception:
-            outcome_col = "failed"
-        with db_session() as db:
-            bj = db.get(AiBatchJob, ai_batch_id)
-            if bj:
-                bj.processed += 1
-                setattr(bj, outcome_col, getattr(bj, outcome_col) + 1)
-                if extra_passed:
-                    bj.audit_passed += 1
-                bj.updated_at = utcnow()
-        jobs.progress(idx)
-    with db_session() as db:
-        bj = db.get(AiBatchJob, ai_batch_id)
-        if bj and bj.status == "running":
-            bj.status = "completed"
-            bj.updated_at = utcnow()
-    return "completed", "", {"ai_batch_id": ai_batch_id}
 
 
 def analyze_image_bytes(
@@ -1203,4 +1079,7 @@ def analyze_image_bytes(
 def register_jobs() -> None:
     jobs.register("vision_pipeline", _handle_vision_single)
     jobs.register("vision_audit", _handle_vision_single)
-    jobs.register("vision_batch", _handle_vision_batch)
+    jobs.register(
+        "vision_batch",
+        lambda job: batch_jobs.handle_vision_batch(job, process_asset_pipeline, jobs.progress),
+    )

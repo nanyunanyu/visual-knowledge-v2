@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
 from app.db.session import reset_engine
+from app.llm.client import reset_endpoint_cache
 
 
 def _test_database_base_url() -> str:
@@ -59,6 +60,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
     monkeypatch.setenv("STORAGE_BACKEND", "local")
     monkeypatch.setenv("SANDBOX_URL", "")
     monkeypatch.delenv("V1_IMAGES_DIR", raising=False)
+    reset_endpoint_cache()
     reset_engine()
 
     alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"
@@ -72,6 +74,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
             command.upgrade(cfg, "head")
         yield tmp_path
     finally:
+        reset_endpoint_cache()
         reset_engine()
         schema_engine.dispose()
         with admin_engine.connect() as conn:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -238,6 +239,14 @@ class ProbeToolbox:
         raise ValueError(f"Unknown tool: {name}")
 
 
+def _parse_json_answer(raw: str) -> dict[str, Any]:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON root must be an object")
+    return parsed
+
+
 def run_agent_tool_loop(
     prompt: str,
     *,
@@ -301,7 +310,7 @@ def run_agent_tool_loop(
                 }
             },
         }
-        result = llm_client.provider_request(base + "/responses", prof["api_key"], f"Agent {schema_name}", body, timeout=180)
+        result = llm_client.responses_request_with_fallback(base, prof["api_key"], f"Agent {schema_name}", body, timeout=180)
         output = result.get("output") or []
         calls = [item for item in output if isinstance(item, dict) and item.get("type") == "function_call"]
         if calls:
@@ -330,7 +339,7 @@ def run_agent_tool_loop(
         if not answer:
             raise BusinessError(502, "Agent 未返回有效结构化输出")
         try:
-            return json.loads(answer)
+            return _parse_json_answer(answer)
         except ValueError as exc:
             raise BusinessError(502, f"Agent 返回的 JSON 无法解析：{exc}") from exc
 
@@ -369,8 +378,8 @@ def run_structured_prompt(
             }
         },
     }
-    res = llm_client.provider_request(base + "/responses", prof["api_key"], f"Agent {schema_name}", body, timeout=120)
+    res = llm_client.responses_request_with_fallback(base, prof["api_key"], f"Agent {schema_name}", body, timeout=120)
     ans = llm_client.response_answer(res)
     if not ans:
         raise BusinessError(502, "Agent 未返回结构化结果")
-    return json.loads(ans)
+    return _parse_json_answer(ans)

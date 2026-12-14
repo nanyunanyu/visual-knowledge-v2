@@ -150,6 +150,7 @@ async function runBulkAi(mode: "pipeline" | "audit", useSelection: boolean) {
           site_id: siteId.value,
           delivery_batch_id: deliveryBatchId.value,
           discipline: discipline.value,
+          subfield: subfield.value,
           ai_stage_state: aiState.value,
           limit: 500,
         };

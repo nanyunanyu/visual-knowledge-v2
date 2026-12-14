@@ -8,7 +8,17 @@ from .agent import (
     run_agent_tool_loop,
     run_structured_prompt,
 )
-from .client import connection_dropped, is_transient_error, list_models, normalized_usage, provider_request, response_answer, test_model_config
+from .client import (
+    connection_dropped,
+    is_transient_error,
+    list_models,
+    normalized_usage,
+    provider_request,
+    reset_endpoint_cache,
+    response_answer,
+    responses_request_with_fallback,
+    test_model_config,
+)
 
 __all__ = [
     "DISPATCH_SCHEMA",
@@ -21,7 +31,9 @@ __all__ = [
     "normalized_usage",
     "object_schema",
     "provider_request",
+    "reset_endpoint_cache",
     "response_answer",
+    "responses_request_with_fallback",
     "run_agent_tool_loop",
     "run_structured_prompt",
     "test_model_config",

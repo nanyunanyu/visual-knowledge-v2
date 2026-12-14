@@ -30,8 +30,17 @@ class PromptSpec:
 
 _VISION_RECOGNITION_SUBJECT_POLICY = (
     "仅根据图中可辨证据判断图片实际所属学科，并将该学科写入 subject；目标学科/主题和来源提示仅用于理解采集背景，"
-    "不能作为限制图片分类的条件。若图片属于另一个可选学科，只要图像本身符合数据集入选标准，仍判为 related，"
-    "并填写图片实际所属学科，以便后续更新分类并生成知识点。只有图片本身缺乏可辨的专业内容时才判为 unrelated 或 uncertain。"
+    "绝对不能作为限制图片分类或拒判的条件。若图片属于另一个可选学科，只要图像本身符合数据集入选标准，必须判为 related，"
+    "并填写图片实际所属学科（从全部可选学科中匹配），以便后续自动纠正分类并生成知识点。"
+    "严禁仅因图片不符合预设目标学科而判为 unrelated。"
+    "只有在图片本身对所有可选学科都缺乏可辨专业内容，或属于风景/建筑外观/日常照/纯装饰图/严重模糊损坏时才判为 unrelated 或 uncertain。"
+)
+
+VISION_RECOGNITION_UNBIASED_RETRY_NOTE = (
+    "复筛指令（重要）：前次初筛疑受预设目标学科限制而误判为 unrelated。本次请完全忽略任何历史学科预设，"
+    "仅根据图像本身是否满足数据集入选标准以及是否属于上述全部可选学科中的任一学科重新判定："
+    "只要具备可辨的大学阶段专业内容，请直接判为 related 并填入实际所属 subject 与 image_type；"
+    "仅当图片本身对所有学科都缺乏可辨专业内容、属于风景/建筑外观/日常/装饰图或模糊损坏时才返回 unrelated 或 uncertain。"
 )
 
 
@@ -56,14 +65,14 @@ _SPECS: tuple[PromptSpec, ...] = (
             "网站图片说明只能作为辅助读图材料：它可以帮助定位主题或解释术语，但不能替代图片本身的结构、符号、数值或关系证据，也不能让模糊、损坏或缺少专业细节的图片通过。若说明与图片矛盾或对应关系不明，应忽略说明。\n"
             "若图片整体不清晰、严重模糊、低分辨率像素化、过暗过曝、存在大面积黑块遮挡或渲染损坏，导致关键文字、符号、数值或核心结构无法有效识别而无法严谨推导知识点，应判为 uncertain 或 unrelated 并在 reason 说明清晰度或图像缺陷，不要勉强判为 related；若仅存在局部可辨笔误且主体清晰仍具备明确教学价值，可判为 related（由后续生成阶段明确纠错）。\n"
             "只有图中有足够细节解释一个具体知识点才是 related；无关或只能描述画面为 unrelated；细节不足或无法确定为 uncertain。\n"
-            "reason 用中文说明判定依据。相关时必须点出一个明确的主知识点，并说出图中支撑它的结构、符号、数值或关系。相关时 subject 必须精确匹配可选学科，image_type 为简短专业图像类型，否则两者留空。"
+            "reason 用中文说明判定依据。相关时必须点出一个明确的主知识点，并说出图中支撑它的结构、符号、数值或关系。相关时 subject 必须精确匹配可选学科，image_type 为简短专业图像类型，否则两者留空。若因仍受目标学科限制而判为 unrelated（而非图片本身缺乏专业内容或损坏），请将 off_target_subject 设为 true（通常应直接判为 related 并填入实际学科）。"
         ),
         placeholders=(
             {"token": "{{dataset_criteria}}", "label": "数据集全局入选标准", "suggested": True},
             {"token": "{{subjects}}", "label": "30 个可选学科清单", "suggested": True},
             {"token": "{{context_label}}", "label": "目标学科/主题/来源上下文 JSON", "suggested": False},
         ),
-        system_suffix='末尾附带 JSON 输出格式：{"relevance":"related|unrelated|uncertain","reason":"...","subject":"...","image_type":"..."}',
+        system_suffix='末尾附带 JSON 输出格式：{"relevance":"related|unrelated|uncertain","reason":"...","subject":"...","image_type":"...","off_target_subject":false}',
     ),
     PromptSpec(
         key="vision_generation",

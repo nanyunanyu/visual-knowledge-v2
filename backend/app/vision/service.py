@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from PIL import Image
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 
 from .. import config, constants, jobs, prompts
 from ..db import advisory_lock, db_session, utcnow
@@ -108,7 +108,7 @@ def _call_vision_responses(
     res = None
     for attempt in range(2):
         try:
-            res = llm_client.provider_request(base + "/responses", api_key, action, body, timeout=180)
+            res = llm_client.responses_request_with_fallback(base, api_key, action, body, timeout=180)
             break
         except BusinessError as exc:
             transient = llm_client.is_transient_error(exc.__cause__ or exc)
@@ -235,6 +235,80 @@ def _accept_audit(parsed: dict[str, Any]) -> dict[str, Any]:
     return {"passed": passed, "blocking_issues": issues, "summary": summary, "fix_instruction": fix_instruction}
 
 
+_FILTERED_STAGE_STATES = frozenset({"unrelated", "uncertain"})
+_NON_ACADEMIC_EXCLUSION_RE = re.compile(
+    r"(?:"
+    r"模糊|不清晰|清晰度不足|低分辨率|像素化|马赛克|过暗|过曝|黑块遮挡|渲染损坏|严重失真|"
+    r"纯?装饰|抽象(?:装饰|图形|色块|曲线|形状)?|卡通|"
+    r"风景照|建筑外观|旅游打卡|日常(?:人物|合影|生活)|生活照|人物肖像|宣传(?:海报|拼图|横幅)|徽标|Logo|会议(?:会场|现场)|"
+    r"(?:没有|缺少|未呈现|缺乏|不含)[^，。；]*?可辨[^，。；]*?(?:专业结构|内部结构|解剖结构|专业细节|学科内容|专业内容)|"
+    r"无足以支撑具体知识点的学科内容"
+    r")"
+)
+_TARGET_MISMATCH_RE = re.compile(
+    r"(?:(?:目标|指定|预设|当前|原)(?:学科|主题)|(?:不符合|不满足)(?:目标|指定|预设|当前|[^，。；]*?学科))"
+)
+_CONTRAST_EXPLAIN_RE = re.compile(r"(?:说明|讲解|解释|展示|体现|属于|适合).*?(?:但|却|而|未|没有|不能)")
+
+
+def _strip_subject_context(context: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in context.items() if k not in {"subject", "topic"}}
+
+
+def _effective_subject_context(context: dict[str, Any], *, detected_subject: str) -> dict[str, Any]:
+    clean_detected = detected_subject.strip()
+    original_subject = str(context.get("subject") or "").strip()
+    updated = dict(context)
+    if clean_detected and original_subject and clean_detected != original_subject:
+        updated["subject"] = clean_detected
+        updated.pop("topic", None)
+    return updated
+
+
+def _should_retry_cross_subject(scr: dict[str, Any], context: dict[str, Any]) -> bool:
+    if scr.get("relevance") != "unrelated":
+        return False
+    preset_subject = str(context.get("subject") or "").strip()
+    preset_topic = str(context.get("topic") or "").strip()
+    if not (preset_subject or preset_topic):
+        return False
+    if scr.get("off_target_subject") is True:
+        return True
+    reason = str(scr.get("reason") or "")
+    has_target_mismatch = bool(_TARGET_MISMATCH_RE.search(reason))
+    if _NON_ACADEMIC_EXCLUSION_RE.search(reason) and not has_target_mismatch:
+        return False
+    if has_target_mismatch:
+        return True
+    if preset_subject and any(sub != preset_subject and sub in reason for sub in constants.VISION_CATEGORIES):
+        return True
+    if preset_subject and preset_subject in reason and _CONTRAST_EXPLAIN_RE.search(reason):
+        return True
+    return False
+
+
+def _transition_ai_stage(db, ann: AssetAnnotation, site_id: str | None, next_state: str) -> None:
+    prev_state = ann.ai_stage_state
+    ann.ai_stage_state = next_state
+    if not site_id:
+        return
+    was_filtered = prev_state in _FILTERED_STAGE_STATES
+    now_filtered = next_state in _FILTERED_STAGE_STATES
+    if was_filtered == now_filtered:
+        return
+    delta = 1 if now_filtered else -1
+    db.execute(
+        update(Site)
+        .where(Site.id == site_id)
+        .values(
+            filtered_vision_count=case(
+                (Site.filtered_vision_count + delta < 0, 0),
+                else_=Site.filtered_vision_count + delta,
+            )
+        )
+    )
+
+
 def _asset_context(asset: Asset, ann: AssetAnnotation) -> dict[str, Any]:
     context = {k: v for k, v in (ann.target_context_json or {}).items() if not k.startswith("source_description")}
     if asset.raw_title:
@@ -253,12 +327,14 @@ def _run_screening_encoded(
     *,
     usage_asset_id: str = "",
     usage_site_id: str = "",
+    unbiased_retry: bool = False,
 ) -> dict[str, Any]:
     base, api_key, model = settings
+    retry_note = f"\n{prompts.VISION_RECOGNITION_UNBIASED_RETRY_NOTE}" if unbiased_retry else ""
     prompt = prompts.render_prompt(
         "vision_recognition",
         {"subjects": "、".join(constants.VISION_CATEGORIES), "context_label": json.dumps({k: v for k, v in context.items() if not k.startswith("source_description")}, ensure_ascii=False)},
-        suffix='\n只返回 JSON：{"relevance":"related|unrelated|uncertain","reason":"...","subject":"...","image_type":"...","source_description_status":"missing|unassessed|helpful|limited|rejected","source_description_reason":"..."}',
+        suffix=f'{retry_note}\n只返回 JSON：{{"relevance":"related|unrelated|uncertain","reason":"...","subject":"...","image_type":"...","off_target_subject":false,"source_description_status":"missing|unassessed|helpful|limited|rejected","source_description_reason":"..."}}',
     )
     prompt += prompt_context(context)
     usage: dict[str, Any] = {}
@@ -272,6 +348,8 @@ def _run_screening_encoded(
         reason = str(parsed.get("reason") or "").strip()[:500]
         subject = str(parsed.get("subject") or "").strip()[:100] if rel == "related" else ""
         image_type = str(parsed.get("image_type") or "").strip()[:100] if rel == "related" else ""
+        raw_off = parsed.get("off_target_subject")
+        off_target_subject = (raw_off is True or (isinstance(raw_off, str) and raw_off.strip().lower() == "true")) if rel == "unrelated" else False
         if rel == "related":
             if subject not in constants.VISION_CATEGORIES or len(reason) < 8:
                 raise ValueError("invalid subject/reason")
@@ -281,6 +359,7 @@ def _run_screening_encoded(
             "reason": reason,
             "subject": subject,
             "image_type": image_type,
+            "off_target_subject": off_target_subject,
             **evaluation,
         }
     except BusinessError:
@@ -289,9 +368,48 @@ def _run_screening_encoded(
         raise BusinessError(502, f"视觉初筛返回异常：{exc}") from exc
 
 
+def _run_screening_with_fallback(
+    encoded: str,
+    context: dict[str, Any],
+    settings: tuple[str, str, str],
+    *,
+    usage_asset_id: str = "",
+    usage_site_id: str = "",
+) -> dict[str, Any]:
+    scr = _run_screening_encoded(
+        encoded,
+        context,
+        settings,
+        usage_asset_id=usage_asset_id,
+        usage_site_id=usage_site_id,
+    )
+    if not _should_retry_cross_subject(scr, context):
+        return {**scr, "fallback_reclassified": False}
+
+    retry_context = _strip_subject_context(context)
+    if scr.get("source_description_status") == "rejected":
+        retry_context = {k: v for k, v in retry_context.items() if k != "source_description"}
+        retry_context["source_description_status"] = "rejected"
+        if scr.get("source_description_reason"):
+            retry_context["source_description_reason"] = scr["source_description_reason"]
+
+    retry = _run_screening_encoded(
+        encoded,
+        retry_context,
+        settings,
+        usage_asset_id=usage_asset_id,
+        usage_site_id=usage_site_id,
+        unbiased_retry=True,
+    )
+    if scr.get("source_description_status") == "rejected" and retry.get("source_description_status") != "rejected":
+        retry["source_description_status"] = "rejected"
+        retry["source_description_reason"] = scr.get("source_description_reason") or retry.get("source_description_reason", "")
+    return {**retry, "fallback_reclassified": retry.get("relevance") == "related"}
+
+
 def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str, str]) -> dict[str, Any]:
     encoded = _encode_asset_image(asset.storage_key, edge=1024, quality=78)
-    return _run_screening_encoded(
+    return _run_screening_with_fallback(
         encoded,
         _asset_context(asset, ann),
         settings,
@@ -395,9 +513,10 @@ def _run_generation(
     fix_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     encoded = _encode_asset_image(asset.storage_key, edge=1600, quality=88)
+    context = _effective_subject_context(_asset_context(asset, ann), detected_subject=subject)
     return _run_generation_encoded(
         encoded,
-        _asset_context(asset, ann),
+        context,
         settings,
         subject=subject,
         image_type=image_type,
@@ -446,9 +565,10 @@ def _run_audit_encoded(
 
 def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], settings: tuple[str, str, str, str]) -> dict[str, Any]:
     encoded = _encode_asset_image(asset.storage_key, edge=1600, quality=88)
+    context = _effective_subject_context(_asset_context(asset, ann), detected_subject=str(annotation.get("subfield") or ""))
     return _run_audit_encoded(
         encoded,
-        _asset_context(asset, ann),
+        context,
         annotation,
         settings,
         usage_asset_id=asset.id,
@@ -467,10 +587,8 @@ def _mark_asset_insufficient(
     with db_session() as db:
         advisory_lock(db, f"asset:{asset_id}")
         ann = db.get(AssetAnnotation, asset_id)
-        was_filtered = False
         if ann:
-            was_filtered = ann.ai_stage_state in {"unrelated", "uncertain"}
-            ann.ai_stage_state = "uncertain"
+            _transition_ai_stage(db, ann, site_id, "uncertain")
             ann.ai_reason = reason[:500]
             ann.ai_error = ""
             if not ann.edited_by_human and not ann.reviewed_by_human:
@@ -487,10 +605,6 @@ def _mark_asset_insufficient(
                 ann.audit_fix_instruction = ""
             ann.active_job_id = None
             ann.updated_at = utcnow()
-        if site_id and not was_filtered:
-            site = db.get(Site, site_id)
-            if site:
-                site.filtered_vision_count += 1
         db.add(AssetEvent(asset_id=asset_id, action="ai_screened", detail=f"{source}判定不足以生成知识点：{reason}"))
     return {"asset_id": asset_id, "ai_stage_state": "uncertain", "reason": reason}
 
@@ -538,7 +652,7 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
                     ann.audit_attempts += 1
                     ann.audited_at = utcnow()
                     ann.audited_content_hash = c_hash
-                    ann.ai_stage_state = "audit_passed" if audit_res["passed"] else "audit_blocked"
+                    _transition_ai_stage(db, ann, asset_snap.source_site_id, "audit_passed" if audit_res["passed"] else "audit_blocked")
                     ann.ai_error = ""
                     ann.active_job_id = None
                     ann.updated_at = utcnow()
@@ -550,7 +664,7 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
                 ann = db.get(AssetAnnotation, asset_id)
                 if ann:
                     ann.audit_status = "failed"
-                    ann.ai_stage_state = "audit_failed"
+                    _transition_ai_stage(db, ann, asset_snap.source_site_id, "audit_failed")
                     ann.ai_error = msg
                     ann.active_job_id = None
                     ann.updated_at = utcnow()
@@ -562,11 +676,13 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
     image_type = ann_snap.image_type
 
     if mode == "pipeline" or not subject:
+        prev_subject = subject or str((ann_snap.target_context_json or {}).get("subject") or "").strip()
         try:
             with db_session() as db:
+                advisory_lock(db, f"asset:{asset_id}")
                 ann = db.get(AssetAnnotation, asset_id)
                 if ann:
-                    ann.ai_stage_state = "recognition_running"
+                    _transition_ai_stage(db, ann, asset_snap.source_site_id, "recognition_running")
             scr = _run_screening(asset_snap, ann_snap, vis_settings)
             save_context_evaluation(
                 asset_id,
@@ -579,34 +695,38 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
                     advisory_lock(db, f"asset:{asset_id}")
                     ann = db.get(AssetAnnotation, asset_id)
                     if ann:
-                        ann.ai_stage_state = scr["relevance"]
+                        _transition_ai_stage(db, ann, asset_snap.source_site_id, scr["relevance"])
                         ann.ai_reason = scr["reason"]
                         ann.ai_error = ""
                         ann.active_job_id = None
                         ann.updated_at = utcnow()
-                    if asset_snap.source_site_id:
-                        site = db.get(Site, asset_snap.source_site_id)
-                        if site:
-                            site.filtered_vision_count += 1
                     db.add(AssetEvent(asset_id=asset_id, action="ai_screened", detail=f"初筛 {scr['relevance']}：{scr['reason']}"))
                 return {"asset_id": asset_id, "ai_stage_state": scr["relevance"], "reason": scr["reason"]}
             subject = scr["subject"]
             image_type = scr["image_type"]
             with db_session() as db:
+                advisory_lock(db, f"asset:{asset_id}")
                 ann = db.get(AssetAnnotation, asset_id)
                 if ann:
-                    ann.discipline = constants.VISION_CATEGORIES.get(subject, "待分类")
-                    ann.subfield = subject
-                    ann.image_type = image_type
+                    allow_direct = not ann.edited_by_human and not ann.reviewed_by_human
+                    if allow_direct:
+                        ann.discipline = constants.VISION_CATEGORIES.get(subject, "待分类")
+                        ann.subfield = subject
+                        ann.image_type = image_type
                     ann.ai_reason = scr["reason"]
-                    ann.ai_stage_state = "generation_running"
+                    _transition_ai_stage(db, ann, asset_snap.source_site_id, "generation_running")
                     ann.updated_at = utcnow()
+                    if prev_subject and subject != prev_subject:
+                        mode_tag = "无偏置复筛确认" if scr.get("fallback_reclassified") else "跨学科重分类"
+                        prefix = "初筛纠正学科" if allow_direct else "初筛建议纠正学科"
+                        db.add(AssetEvent(asset_id=asset_id, action="ai_subject_corrected", detail=f"{prefix}：{prev_subject} → {subject}（{mode_tag}）"))
         except Exception as exc:
             msg = config.redact_secrets(str(exc.detail) if isinstance(exc, BusinessError) else str(exc))[:1000]
             with db_session() as db:
+                advisory_lock(db, f"asset:{asset_id}")
                 ann = db.get(AssetAnnotation, asset_id)
                 if ann:
-                    ann.ai_stage_state = "recognition_failed"
+                    _transition_ai_stage(db, ann, asset_snap.source_site_id, "recognition_failed")
                     ann.ai_error = msg
                     ann.active_job_id = None
                     ann.updated_at = utcnow()
@@ -615,9 +735,10 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
     # Step 2: Generation
     try:
         with db_session() as db:
+            advisory_lock(db, f"asset:{asset_id}")
             ann = db.get(AssetAnnotation, asset_id)
             if ann:
-                ann.ai_stage_state = "generation_running"
+                _transition_ai_stage(db, ann, asset_snap.source_site_id, "generation_running")
         gen = _run_generation(asset_snap, ann_snap, vis_settings, subject=subject, image_type=image_type)
     except _UnsupportedImage as exc:
         return _mark_asset_insufficient(
@@ -630,9 +751,10 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
     except Exception as exc:
         msg = config.redact_secrets(str(exc.detail) if isinstance(exc, BusinessError) else str(exc))[:1000]
         with db_session() as db:
+            advisory_lock(db, f"asset:{asset_id}")
             ann = db.get(AssetAnnotation, asset_id)
             if ann:
-                ann.ai_stage_state = "generation_failed"
+                _transition_ai_stage(db, ann, asset_snap.source_site_id, "generation_failed")
                 ann.ai_error = msg
                 ann.active_job_id = None
                 ann.updated_at = utcnow()
@@ -641,18 +763,20 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
     # Step 3: Model Audit (+ 1 automatic fix retry if blocked)
     try:
         with db_session() as db:
+            advisory_lock(db, f"asset:{asset_id}")
             ann = db.get(AssetAnnotation, asset_id)
             if ann:
-                ann.ai_stage_state = "audit_running"
+                _transition_ai_stage(db, ann, asset_snap.source_site_id, "audit_running")
                 ann.audit_status = "running"
                 ann.updated_at = utcnow()
         audit_res = _run_audit(asset_snap, ann_snap, gen, aud_settings)
     except Exception as exc:
         msg = config.redact_secrets(str(exc.detail) if isinstance(exc, BusinessError) else str(exc))[:1000]
         with db_session() as db:
+            advisory_lock(db, f"asset:{asset_id}")
             ann = db.get(AssetAnnotation, asset_id)
             if ann:
-                ann.ai_stage_state = "audit_failed"
+                _transition_ai_stage(db, ann, asset_snap.source_site_id, "audit_failed")
                 ann.audit_status = "failed"
                 ann.ai_error = msg
                 ann.active_job_id = None
@@ -719,7 +843,7 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
         ann.audited_at = utcnow()
         ann.audited_content_hash = c_hash
         final_state = "audit_passed" if audit_res["passed"] else "audit_blocked"
-        ann.ai_stage_state = final_state
+        _transition_ai_stage(db, ann, asset_snap.source_site_id, final_state)
         ann.ai_error = ""
         ann.active_job_id = None
         ann.updated_at = utcnow()
@@ -734,6 +858,7 @@ class AiBatchInput(BaseModel):
     site_id: str = ""
     delivery_batch_id: str = ""
     discipline: str = ""
+    subfield: str = ""
     ai_stage_state: str = ""
     limit: int = Field(default=500, ge=1, le=2000)
 
@@ -773,8 +898,13 @@ def submit_bulk_ai(payload: AiBatchInput) -> dict[str, Any]:
                 stmt = stmt.where(Asset.delivery_batch_id == payload.delivery_batch_id)
             if payload.discipline:
                 stmt = stmt.where(AssetAnnotation.discipline == payload.discipline)
+            if payload.subfield:
+                stmt = stmt.where(AssetAnnotation.subfield == payload.subfield)
             if payload.ai_stage_state:
-                stmt = stmt.where(AssetAnnotation.ai_stage_state == payload.ai_stage_state)
+                if payload.ai_stage_state == "failed":
+                    stmt = stmt.where(AssetAnnotation.ai_stage_state.in_(("recognition_failed", "generation_failed", "audit_failed")))
+                else:
+                    stmt = stmt.where(AssetAnnotation.ai_stage_state == payload.ai_stage_state)
             elif payload.mode in {"pipeline", "generate"}:
                 stmt = stmt.where(
                     AssetAnnotation.ai_stage_state.in_(("raw_collected", "recognition_pending", "recognition_failed", "generation_failed", "audit_failed")),
@@ -962,7 +1092,7 @@ def analyze_image_bytes(
 
     assert vis_settings is not None
     encoded_1024 = _encode_image_bytes(raw_bytes, edge=1024, quality=78)
-    scr = _run_screening_encoded(encoded_1024, context, vis_settings)
+    scr = _run_screening_with_fallback(encoded_1024, context, vis_settings)
     if scr["relevance"] != "related":
         return {
             "id": record_id,
@@ -985,8 +1115,9 @@ def analyze_image_bytes(
 
     subject = scr["subject"]
     image_type = scr["image_type"] or "专业图像"
+    gen_context = _effective_subject_context(context, detected_subject=subject)
     try:
-        gen = _run_generation_encoded(encoded_1600, context, vis_settings, subject=subject, image_type=image_type)
+        gen = _run_generation_encoded(encoded_1600, gen_context, vis_settings, subject=subject, image_type=image_type)
     except _UnsupportedImage as exc:
         return {
             "id": record_id,
@@ -1007,12 +1138,12 @@ def analyze_image_bytes(
             "audit_issues": [],
         }
 
-    audit_res = _run_audit_encoded(encoded_1600, context, gen, aud_settings)
+    audit_res = _run_audit_encoded(encoded_1600, gen_context, gen, aud_settings)
     if not audit_res["passed"]:
         try:
             gen = _run_generation_encoded(
                 encoded_1600,
-                context,
+                gen_context,
                 vis_settings,
                 subject=subject,
                 image_type=image_type,
@@ -1026,7 +1157,7 @@ def analyze_image_bytes(
                     },
                 },
             )
-            audit_res = _run_audit_encoded(encoded_1600, context, gen, aud_settings)
+            audit_res = _run_audit_encoded(encoded_1600, gen_context, gen, aud_settings)
         except _UnsupportedImage as exc:
             return {
                 "id": record_id,

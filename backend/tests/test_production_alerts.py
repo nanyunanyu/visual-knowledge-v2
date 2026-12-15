@@ -30,7 +30,7 @@ def seed_stalled_site(now):
             created_at=now - timedelta(hours=4), started_at=now - timedelta(hours=4),
         ))
         db.add(ModelUsage(
-            site_id="site-1", model="m", stage="site_map", usage_known=True,
+            site_id="site-1", model="m", stage="generation", usage_known=True,
             status="succeeded", input_tokens=300_000, output_tokens=200_000,
             created_at=now - timedelta(hours=1),
         ))
@@ -57,13 +57,15 @@ def test_snapshots_aggregate_calls_without_multiplying_by_assets_or_runs(product
             id="run-2", site_id="site-1", trigger_kind="manual", status="queued",
             created_at=now - timedelta(hours=5),
         ))
-        # Retain site-level usage across collection, generation and audit,
-        # including known usage on a failed request and usage at the anchor.
+        # Only recognition and knowledge generation/correction belong in the
+        # token alert; site setup, collection and audit usage is excluded.
         for stage, at, tokens, known, status in (
             ("site_map", latest - timedelta(seconds=1), 9_000_000, True, "succeeded"),
             ("site_collect", latest, 15, True, "succeeded"),
+            ("recognition", latest + timedelta(minutes=5), 45, True, "succeeded"),
             ("generation", latest + timedelta(minutes=10), 140, True, "succeeded"),
             ("audit", latest + timedelta(minutes=20), 30, True, "failed"),
+            ("audit_fix", latest + timedelta(minutes=25), 20, True, "succeeded"),
             ("audit", latest + timedelta(minutes=30), 9_000_000, False, "succeeded"),
             ("generation", now + timedelta(hours=1), 9_000_000, True, "succeeded"),
         ):
@@ -76,7 +78,7 @@ def test_snapshots_aggregate_calls_without_multiplying_by_assets_or_runs(product
     with db_session() as db:
         snapshots = production_snapshots(db, now=now)
     assert len(snapshots) == 1
-    assert snapshots[0].tokens_since_ingest == 500_185  # Original 500k call is after the latest asset.
+    assert snapshots[0].tokens_since_ingest == 500_205
     assert snapshots[0].latest_asset_at == latest
     assert snapshots[0].active_run_since == now - timedelta(hours=5)
 
@@ -92,7 +94,7 @@ def test_snapshot_site_scope_and_queued_run_fallback(production_clock):
         db.flush()
         for name in ("known", "unknown", "deleted", "missing"):
             db.add(ModelUsage(
-                site_id=name, model="m", usage_known=name != "unknown", status="succeeded",
+                site_id=name, model="m", stage="generation", usage_known=name != "unknown", status="succeeded",
                 input_tokens=600_000, created_at=now - timedelta(hours=1),
             ))
         db.add(CollectionRun(
@@ -106,6 +108,33 @@ def test_snapshot_site_scope_and_queued_run_fallback(production_clock):
     assert snapshots["known"].active_run_since is None
     assert snapshots["queued"].active_run_since == now - timedelta(hours=3)
     assert snapshots["queued"].tokens_since_ingest == 0
+
+
+def test_non_vision_and_non_generation_usage_does_not_trigger_token_alert(production_clock):
+    now = production_clock[0]
+    with db_session() as db:
+        db.add(Site(id="setup-only", slug="setup-only", name="Setup only", created_at=now - timedelta(days=2)))
+        db.add(ModelUsage(
+            site_id="setup-only", model="m", stage="authoring", usage_known=True,
+            status="succeeded", input_tokens=900_000, output_tokens=0,
+            created_at=now - timedelta(minutes=1),
+        ))
+    service.evaluate_alerts()
+    with db_session() as db:
+        assert db.scalars(select(SystemAlert)).all() == []
+
+
+def test_nonqualifying_stage_resolves_existing_token_alert(production_clock):
+    seed_stalled_site(production_clock[0])
+    service.evaluate_alerts()
+    with db_session() as db:
+        usage = db.scalar(select(ModelUsage).where(ModelUsage.site_id == "site-1"))
+        usage.stage = "authoring"
+    production_clock[0] += timedelta(minutes=1)
+    service.evaluate_alerts()
+    with db_session() as db:
+        alert = db.scalar(select(SystemAlert).where(SystemAlert.kind == "token_without_ingest"))
+        assert alert.status == "resolved"
 
 
 @pytest.mark.parametrize("settings,expected_kind", [

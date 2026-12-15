@@ -83,7 +83,7 @@ def test_site_alerts_resolve_after_new_asset_is_ingested(isolated_env):
         db.add(
             ModelUsage(
                 site_id="site-1",
-                stage="site_map",
+                stage="generation",
                 model="agent-model",
                 input_tokens=300_000,
                 output_tokens=200_000,

@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import config, jobs
-from app.collection import preparation, sandbox_client, verifier
+from app.collection import mapper, preparation, sandbox_client, verifier
 from app.db import db_session
 from app.db.models import AppSetting, PreparationReport, Site, SiteAdapter, SiteScope
 from app.errors import BusinessError
@@ -237,6 +237,158 @@ def test_receipt_forgery_and_early_ai_final_are_rejected(
         report = db.query(PreparationReport).filter_by(site_id=site["id"]).one()
         assert report.status == "failed" and report.data["budget"]["turns"] == 2
         assert db.get(Site, site["id"]).active_adapter_id is None
+
+
+def test_site_mapping_binds_forged_evidence_ids_to_probe_receipts(
+    isolated_env, mock_gallery_server, monkeypatch
+):
+    site = site_at(mock_gallery_server)
+    monkeypatch.setenv("AGENT_API_KEY", "test-key")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "test-model")
+    calls = iter([
+        {
+            "output": [{
+                "type": "function_call",
+                "call_id": "probe",
+                "name": "probe_http",
+                "arguments": json.dumps({"url": f"{mock_gallery_server}/api/items?page=1"}),
+            }]
+        },
+        {
+            "output": [{
+                "type": "message",
+                "content": [{
+                    "type": "output_text",
+                    "text": json.dumps({
+                        "status": "ready",
+                        "evidence_ids": ["forged-top-level"],
+                        "site_kind": "rest_api",
+                        "estimated_total": 8,
+                        "two_hop_detail": False,
+                        "description_strategy": None,
+                        "strategy_summary": "JSON API 分页采集",
+                        "media_hosts": ["127.0.0.1"],
+                        "notes": "ok",
+                        "scopes": [{
+                            "scope_key": "default",
+                            "label": "图库",
+                            "entry_url": f"{mock_gallery_server}/api/items?page=1",
+                            "estimated_items": 8,
+                            "structure_key": "json-pages",
+                            "evidence_ids": ["forged-scope"],
+                            "extraction": {
+                                "kind": "json",
+                                "items_path": "items",
+                                "image_path": "image_url",
+                                "detail_path": "",
+                                "description_path": "",
+                                "next_path": "next_page",
+                                "total_path": "",
+                                "items_css": "",
+                                "image_css": "",
+                                "detail_css": "",
+                                "description_css": "",
+                                "next_css": "",
+                                "terminal_css": "",
+                            },
+                            "probe_request": {
+                                "url": f"{mock_gallery_server}/api/items?page=1",
+                                "method": "GET",
+                                "body": "",
+                            },
+                        }],
+                    }),
+                }],
+            }]
+        },
+    ])
+    monkeypatch.setattr(
+        llm_client, "responses_request_with_fallback", lambda *a, **kw: next(calls)
+    )
+
+    result = mapper.map_site(site["id"])
+    assert result["status"] == "mapped"
+    manifest = result["manifest"]
+    assert manifest["evidence_ids"] and "forged-top-level" not in manifest["evidence_ids"]
+    assert manifest["scopes"][0]["evidence_ids"]
+    assert "forged-scope" not in manifest["scopes"][0]["evidence_ids"]
+    with db_session() as db:
+        report = db.query(PreparationReport).filter_by(site_id=site["id"]).one()
+        receipt_ids = {receipt["id"] for receipt in report.data["receipts"]}
+        assert set(manifest["evidence_ids"]).issubset(receipt_ids)
+        assert set(manifest["scopes"][0]["evidence_ids"]).issubset(receipt_ids)
+
+
+def test_script_author_binds_missing_model_evidence_to_real_probe_receipts(
+    isolated_env, mock_gallery_server, monkeypatch
+):
+    site = site_at(mock_gallery_server)
+    monkeypatch.setenv("AGENT_API_KEY", "test-key")
+    monkeypatch.setenv("AGENT_SUB_MODEL", "test-model")
+    responses = iter([
+        {
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "probe",
+                    "name": "probe_http",
+                    "arguments": json.dumps({"url": f"{mock_gallery_server}/api/items?page=1"}),
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "trial",
+                    "name": "test_collector_script",
+                    "arguments": json.dumps({
+                        "script_code": GOOD_PAGINATED_SCRIPT,
+                        "entry_url": f"{mock_gallery_server}/api/items?page=1",
+                    }),
+                },
+            ]
+        },
+        {
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{
+                        "type": "output_text",
+                        "text": json.dumps({
+                            "status": "ready",
+                            "evidence_ids": ["model-omitted-the-real-uuid"],
+                            "strategy_summary": "JSON API 分页采集",
+                            "script_code": GOOD_PAGINATED_SCRIPT,
+                            "media_hosts": ["127.0.0.1"],
+                            "notes": "ok",
+                        }),
+                    }],
+                }
+            ]
+        },
+    ])
+    monkeypatch.setattr(
+        llm_client, "responses_request_with_fallback", lambda *a, **kw: next(responses)
+    )
+
+    @preparation.prepared
+    def author(site_id):
+        return agent.run_agent_tool_loop(
+            "author",
+            schema_name="script_author",
+            schema=agent.SCRIPT_AUTHOR_SCHEMA,
+            toolbox=agent.ProbeToolbox(
+                entry_url=f"{mock_gallery_server}/api/items?page=1", stage="authoring"
+            ),
+            include_test_script=True,
+            max_turns=2,
+            stage="authoring",
+        )
+
+    answer = author(site["id"])
+    assert answer["status"] == "ready"
+    assert len(answer["evidence_ids"]) == 1
+    with db_session() as db:
+        report = db.query(PreparationReport).filter_by(site_id=site["id"]).one()
+        assert answer["evidence_ids"][0] == report.data["receipts"][0]["id"]
+        assert report.data["budget"]["trials"] == 1
 
 
 def test_scope_selection_covers_structures_and_blocks_excess(isolated_env):

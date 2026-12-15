@@ -283,6 +283,55 @@ def _parse_json_answer(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _bind_current_stage_evidence(answer: dict[str, Any], toolbox: ProbeToolbox) -> dict[str, Any]:
+    """Replace model-echoed evidence IDs with receipts issued for this stage.
+
+    Models occasionally omit or mistype UUIDs they just received from tools.
+    The backend owns these receipts, so it can safely repair that reference
+    while still requiring a real successful probe before accepting a ready
+    result. Scope references are kept only when they match this stage and are
+    otherwise filled from an exact URL match.
+    """
+    ctx = toolbox.ctx
+    if not ctx:
+        return answer
+
+    receipts = [receipt for receipt in ctx.receipts if receipt.get("stage") == toolbox.stage]
+    by_id = {receipt["id"]: receipt for receipt in receipts}
+    status = answer.get("status")
+    claimed = answer.get("evidence_ids")
+    claimed = claimed if isinstance(claimed, list) else []
+    refs = list(dict.fromkeys(ref for ref in claimed if isinstance(ref, str) and ref in by_id))
+    if status == "ready":
+        refs = [ref for ref in refs if 200 <= int(by_id[ref].get("status") or 0) < 400]
+    if not refs:
+        refs = [
+            receipt["id"]
+            for receipt in receipts
+            if status != "ready" or 200 <= int(receipt.get("status") or 0) < 400
+        ]
+    answer["evidence_ids"] = refs
+
+    for scope in answer.get("scopes") or []:
+        if not isinstance(scope, dict):
+            continue
+        scope_claimed = scope.get("evidence_ids")
+        scope_refs = list(
+            dict.fromkeys(
+                ref for ref in scope_claimed or []
+                if isinstance(ref, str) and ref in by_id
+            )
+        )
+        if not scope_refs:
+            entry_url = scope.get("entry_url")
+            scope_refs = [
+                receipt["id"] for receipt in receipts
+                if entry_url and receipt.get("url") == entry_url
+            ]
+        scope["evidence_ids"] = scope_refs
+    return answer
+
+
 @model_call_chain()
 def run_agent_tool_loop(
     prompt: str,
@@ -386,6 +435,7 @@ def run_agent_tool_loop(
             parsed = _parse_json_answer(answer)
             if toolbox.ctx:
                 try:
+                    parsed = _bind_current_stage_evidence(parsed, toolbox)
                     refs = parsed.get("evidence_ids") or []
                     records = toolbox.ctx.validate_refs(refs, successful=parsed.get("status") == "ready")
                     if parsed.get("status") == "manual" and any(int(r.get("status") or 0) in {401, 403} for r in records):

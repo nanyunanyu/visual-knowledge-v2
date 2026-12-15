@@ -356,7 +356,7 @@ onUnmounted(() => {
             <th class="px-3 py-3">完结度状态</th>
             <th class="px-3 py-3">Scope 进度</th>
             <th class="px-3 py-3">采集漏斗（入库 / 发现 / 预估）</th>
-            <th class="px-3 py-3">脚本与策略</th>
+            <th class="min-w-[160px] whitespace-nowrap px-3 py-3">脚本与策略</th>
             <th class="px-3 py-3">最近运行</th>
             <th class="sticky right-0 z-30 w-px whitespace-nowrap bg-slate-50 px-3 py-3 text-right dark:bg-slate-950">操作</th>
           </tr>
@@ -414,7 +414,7 @@ onUnmounted(() => {
                   去重 {{ row.deduped_count }} · 质检筛 {{ row.filtered_quality_count }} · AI筛 {{ row.filtered_vision_count }}
                 </div>
               </td>
-              <td class="px-3 py-3 text-xs">
+              <td class="min-w-[160px] whitespace-nowrap px-3 py-3 text-xs">
                 <div v-if="row.active_adapter" class="flex items-center gap-1.5">
                   <StatusBadge
                     :label="`v${row.active_adapter.version} · ${row.active_adapter.verification_status}`"
@@ -422,7 +422,7 @@ onUnmounted(() => {
                   />
                 </div>
                 <span v-else class="text-slate-400">尚无脚本</span>
-                <div class="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500">
+                <div class="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[11px] text-slate-500">
                   <span>{{ row.auto_process_ai ? "自动识图AI" : "先纯采后加工" }}</span>
                   <span v-if="row.schedule_enabled">· 定期巡检</span>
                 </div>

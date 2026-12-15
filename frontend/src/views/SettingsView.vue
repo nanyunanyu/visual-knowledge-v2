@@ -10,6 +10,7 @@ const auditForm = ref({ base_url: "", api_key: "", clear_api_key: false, model: 
 const collectorForm = ref({ policy: "open", allow_private_hosts: false, max_image_mib: 20, resolution_mode: "any", custom_long_edge: 1280, custom_short_edge: 720, max_pages_per_run: 120 });
 const promptDrafts = ref<Record<string, string>>({});
 const modelsList = ref<Record<string, string[]>>({ agent: [], vision: [], audit: [] });
+const reasoningEffortOptions = ["low", "medium", "high", "xhigh"];
 
 async function load() {
   try {
@@ -155,6 +156,13 @@ onMounted(() => void load());
         <input v-model="agentForm.main_agent_model" list="agent-models" placeholder="主 Agent 模型 ID" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <input v-model="agentForm.sub_agent_model" list="agent-models" placeholder="子 Agent 模型 ID" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <datalist id="agent-models"><option v-for="m in modelsList.agent" :key="m" :value="m" /></datalist>
+        <div class="space-y-1.5">
+          <label for="agent-reasoning-effort" class="block font-medium text-slate-700 dark:text-slate-300">思考强度</label>
+          <select id="agent-reasoning-effort" v-model="agentForm.reasoning_effort" aria-describedby="agent-reasoning-effort-help" class="w-full cursor-pointer rounded border border-slate-200 bg-white px-2.5 py-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 dark:border-slate-700 dark:bg-slate-950">
+            <option v-for="option in reasoningEffortOptions" :key="option" :value="option">{{ option }}</option>
+          </select>
+          <p id="agent-reasoning-effort-help" class="text-slate-500 dark:text-slate-400">主、子 Agent 共用此设置，默认为 high。</p>
+        </div>
         <div class="flex gap-2">
           <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="fetchModels('agent')">拉取模型</button>
           <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="testConn('agent')">测试</button>
@@ -171,6 +179,13 @@ onMounted(() => void load());
         <input v-model="visionForm.api_key" type="password" :placeholder="state.vision?.api_key_configured ? '已保存密钥' : 'API Key'" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <input v-model="visionForm.model" list="vision-models" placeholder="视觉模型 ID" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <datalist id="vision-models"><option v-for="m in modelsList.vision" :key="m" :value="m" /></datalist>
+        <div class="space-y-1.5">
+          <label for="vision-reasoning-effort" class="block font-medium text-slate-700 dark:text-slate-300">思考强度</label>
+          <select id="vision-reasoning-effort" v-model="visionForm.reasoning_effort" aria-describedby="vision-reasoning-effort-help" class="w-full cursor-pointer rounded border border-slate-200 bg-white px-2.5 py-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 dark:border-slate-700 dark:bg-slate-950">
+            <option v-for="option in reasoningEffortOptions" :key="option" :value="option">{{ option }}</option>
+          </select>
+          <p id="vision-reasoning-effort-help" class="text-slate-500 dark:text-slate-400">用于初筛与知识点生成，默认为 high。</p>
+        </div>
         <div class="flex gap-2">
           <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="fetchModels('vision')">拉取模型</button>
           <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="testConn('vision')">测试</button>
@@ -187,6 +202,14 @@ onMounted(() => void load());
         <input v-model="auditForm.api_key" type="password" :placeholder="state.audit?.api_key_configured ? '已保存密钥' : 'API Key（可选）'" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <input v-model="auditForm.model" list="audit-models" placeholder="审核模型 ID（可选）" class="w-full rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
         <datalist id="audit-models"><option v-for="m in modelsList.audit" :key="m" :value="m" /></datalist>
+        <div class="space-y-1.5">
+          <label for="audit-reasoning-effort" class="block font-medium text-slate-700 dark:text-slate-300">思考强度</label>
+          <select id="audit-reasoning-effort" v-model="auditForm.reasoning_effort" aria-describedby="audit-reasoning-effort-help" class="w-full cursor-pointer rounded border border-slate-200 bg-white px-2.5 py-1.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 dark:border-slate-700 dark:bg-slate-950">
+            <option value="">跟随视觉模型（当前：{{ state.vision?.reasoning_effort || "high" }}）</option>
+            <option v-for="option in reasoningEffortOptions" :key="option" :value="option">{{ option }}</option>
+          </select>
+          <p id="audit-reasoning-effort-help" class="text-slate-500 dark:text-slate-400">{{ auditForm.reasoning_effort ? "为审核模型单独指定思考强度。" : "默认跟随视觉模型已保存的强度，保存视觉配置后自动同步。" }}</p>
+        </div>
         <div class="flex gap-2">
           <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="fetchModels('audit')">拉取模型</button>
           <button type="button" class="rounded border border-slate-200 px-2 py-1 dark:border-slate-700 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 hover:border-slate-300 hover:bg-slate-50 dark:hover:border-slate-600 dark:hover:bg-slate-800" @click="testConn('audit')">测试</button>
@@ -194,6 +217,8 @@ onMounted(() => void load());
         </div>
       </section>
     </div>
+
+    <p class="text-xs text-slate-500 dark:text-slate-400">思考强度越高，通常耗时与 Token 消耗也会增加，支持的档位取决于所选模型。修改后点击对应卡片的“保存”生效，也可先点击“测试”验证。</p>
 
     <!-- Collector Strategy -->
     <section class="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs dark:border-slate-800 dark:bg-slate-900">

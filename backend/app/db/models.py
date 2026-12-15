@@ -129,10 +129,23 @@ class SiteAdapter(Base):
     script_sha256: Mapped[str] = mapped_column(Text, default="", nullable=False)
     strategy_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     verification_status: Mapped[str] = mapped_column(Text, default="draft", nullable=False)
+    verification_policy_version: Mapped[int] = mapped_column(Integer, default=2, server_default="2", nullable=False)
     verification_report_json: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     disabled_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class PreparationReport(Base):
+    __tablename__ = "preparation_reports"
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    site_id: Mapped[str] = mapped_column(Text, ForeignKey("sites.id", ondelete="CASCADE"), index=True, nullable=False)
+    job_id: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    adapter_id: Mapped[str | None] = mapped_column(Text, ForeignKey("site_adapters.id", ondelete="SET NULL"), nullable=True)
+    status: Mapped[str] = mapped_column(Text, default="running", nullable=False)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class CollectionRun(Base):

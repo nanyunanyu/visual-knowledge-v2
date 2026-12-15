@@ -52,6 +52,7 @@ export const AUDIT_STATUS_META: Record<string, { label: string; tone: string }> 
 export const SITE_JOB_KIND_META: Record<string, { label: string; tone: string }> = {
   site_map: { label: "AI 结构盘点", tone: "indigo" },
   site_author: { label: "AI 编写脚本", tone: "sky" },
+  site_verify: { label: "采集器复验", tone: "indigo" },
   site_collect: { label: "站点采集", tone: "amber" },
 };
 
@@ -137,3 +138,23 @@ export const toast = {
   error: (text: string) => notify("error", text, 5200),
   info: (text: string) => notify("info", text),
 };
+
+export interface PreparationReportSummary {
+  id: string; job_id: string; adapter_id: string | null; status: string;
+  created_at: string; updated_at: string; elapsed_seconds: number; stop_reason: string;
+}
+export interface ScopeVerificationResult {
+  scope_key: string; label?: string; entry_url: string; passed: boolean; issues: string[];
+  completion?: string; run1_items?: number; run2_items?: number; valid_sample_count?: number;
+  cursor_resume_check?: { tested: boolean; passed: boolean; reason: string };
+}
+export interface PreparationReport {
+  id: string; status: string; adapter_id: string | null; job_id: string;
+  schema_version: number; elapsed_seconds: number; stop_reason: string;
+  config: Record<string, number | string | boolean>; budget: Record<string, number>;
+  verification?: { total_scopes: number; selected_scopes: number; verified_scopes?: number;
+    scope_results: ScopeVerificationResult[]; untested_scopes?: string[]; issues?: string[] };
+  receipts: { id: string; stage: string; kind: string; url: string; final_url: string;
+    status: number; image_count: number; facts?: { count?: number; error?: string }; error?: string }[];
+  usage?: { input_tokens: number | null; output_tokens: number | null; cost: string | null; unknown_calls: number | null };
+}

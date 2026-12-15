@@ -1,13 +1,16 @@
 """Four-stage strict script verification (AST, multi-page, cursor resume, sample quality)."""
+
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import re
 from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from .. import config, constants, jobs
 from ..assets import quality as img_quality
@@ -16,7 +19,7 @@ from ..db.models import Site, SiteAdapter, SiteScope
 from ..errors import BusinessError
 from ..sites import url_utils
 from ..source_context import summarize_item_contexts
-from . import sandbox_client
+from . import sandbox_client, preparation
 
 
 def _item_identity(item: dict[str, Any]) -> str:
@@ -49,15 +52,26 @@ def _check_samples(
     results: list[dict[str, Any]] = []
     seen_sha: set[str] = set()
     for item in items[: max(limit * 2, 10)]:
+        if preparation.current():
+            preparation.current().check()
         if len(results) >= limit:
             break
         image_url = str(item.get("image_url") or item.get("source_url") or "").strip()
-        ev: dict[str, Any] = {"url": image_url, "page_url": str(item.get("page_url") or ""), "valid": False, "reason": ""}
+        ev: dict[str, Any] = {
+            "url": image_url,
+            "page_url": str(item.get("page_url") or ""),
+            "valid": False,
+            "reason": "",
+        }
         try:
             if item.get("artifact_b64"):
                 blob = base64.b64decode(item["artifact_b64"])
             elif image_url:
-                item_headers = item.get("request_headers") if isinstance(item.get("request_headers"), dict) else {}
+                item_headers = (
+                    item.get("request_headers")
+                    if isinstance(item.get("request_headers"), dict)
+                    else {}
+                )
                 blob, mime, _ = sandbox_client.fetch_media(
                     image_url,
                     headers={**creds_headers, **item_headers},
@@ -74,13 +88,555 @@ def _check_samples(
             if chk.sha256 in seen_sha:
                 raise ValueError("与其它样本图片完全重复")
             seen_sha.add(chk.sha256)
-            ev.update(valid=True, width=chk.width, height=chk.height, quality=chk.quality, reason=chk.note)
+            ev.update(
+                valid=True,
+                width=chk.width,
+                height=chk.height,
+                quality=chk.quality,
+                reason=chk.note,
+            )
         except Exception as exc:
             ev["reason"] = config.redact_secrets(str(exc))[:300]
         results.append(ev)
     return results
 
 
+def _scope_targets(
+    db, site: Site, manifest: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    existing = db.scalars(
+        select(SiteScope)
+        .where(SiteScope.site_id == site.id)
+        .order_by(SiteScope.scope_key)
+    ).all()
+    skipped = {s.scope_key for s in existing if s.status == "skipped"}
+    targets = {
+        s.scope_key: {
+            "scope_key": s.scope_key,
+            "label": s.label,
+            "entry_url": s.entry_url,
+            "estimated_items": s.estimated_items,
+        }
+        for s in existing
+        if s.status != "skipped"
+    }
+    for raw in (manifest or {}).get("scopes", []):
+        key = str(raw.get("scope_key") or "").strip()
+        if key and key not in skipped and raw.get("entry_url"):
+            targets[key] = {**targets.get(key, {}), **raw}
+    if not targets and not existing:
+        targets["default"] = {
+            "scope_key": "default",
+            "label": "默认入口",
+            "entry_url": site.canonical_url or site.entry_url,
+            "estimated_items": site.estimated_total,
+        }
+    seen = set()
+    result = []
+    for sc in sorted(targets.values(), key=lambda s: s["scope_key"]):
+        try:
+            url = url_utils.normalized_url(
+                str(sc["entry_url"]).strip(), strip_tracking=False
+            )
+        except ValueError as exc:
+            raise BusinessError(422, f"栏目入口无效：{exc}") from exc
+        sc["entry_url"] = url
+        if url in seen:
+            continue
+        seen.add(url)
+        # AI-specified groups are refined with endpoint shape; different APIs cannot collapse.
+        from urllib.parse import urlsplit
+
+        p = urlsplit(url)
+        route = re.sub(r"\d+", "#", p.path.rsplit("/", 1)[0])
+        sc["family"] = (
+            f"{p.netloc}{route}|{sc.get('structure_key') or 'unknown'}|{json.dumps(sc.get('extraction') or {}, sort_keys=True)}"
+        )
+        result.append(sc)
+    return result
+
+
+def target_fingerprint(site: Site, targets: list[dict[str, Any]]) -> str:
+    payload = {
+        "entry_url": site.entry_url,
+        "canonical_url": site.canonical_url,
+        "scopes": [
+            {
+                k: s.get(k)
+                for k in (
+                    "scope_key",
+                    "entry_url",
+                    "extraction",
+                    "structure_key",
+                    "probe_request",
+                )
+            }
+            for s in targets
+        ],
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def select_scopes(
+    targets: list[dict[str, Any]], options: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    ordered = sorted(
+        targets, key=lambda s: (-int(s.get("estimated_items") or 0), s["scope_key"])
+    )
+    selected, families = [], set()
+    for sc in ordered:
+        if sc["family"] not in families:
+            selected.append(sc)
+            families.add(sc["family"])
+    issues = []
+    if len(selected) > options["verify_scope_limit"]:
+        issues.append("栏目结构数量超过验收上限，覆盖证据不足")
+        selected = selected[: options["verify_scope_limit"]]
+    for sc in ordered:
+        if len(selected) >= min(len(ordered), options["verify_scope_target"]):
+            break
+        if sc not in selected:
+            selected.append(sc)
+    if not selected:
+        issues.append("没有可验收的有效栏目")
+    return selected, issues
+
+
+def _auto_rules(result: dict[str, Any]) -> dict[str, str]:
+    """Conservative defaults for manual/repository scripts lacking authoring hints."""
+    preview = result.get("json_preview")
+    if preview:
+        try:
+            obj = json.loads(preview)
+        except ValueError:
+            return {}
+        if isinstance(obj, list):
+            path, rows = "", obj
+        elif isinstance(obj, dict):
+            path = next(
+                (
+                    k
+                    for k in ("items", "results", "data", "records")
+                    if isinstance(obj.get(k), list)
+                ),
+                "",
+            )
+            rows = obj.get(path, [])
+        else:
+            return {}
+        sample = rows[0] if rows and isinstance(rows[0], dict) else {}
+        image = next(
+            (
+                k
+                for k in ("image_url", "original_url", "image", "url")
+                if isinstance(sample.get(k), str)
+            ),
+            "image_url",
+        )
+        nxt = next(
+            (
+                k
+                for k in ("next_page", "next_cursor", "next", "has_more")
+                if isinstance(obj, dict) and k in obj
+            ),
+            "",
+        )
+        return {
+            "kind": "json",
+            "items_path": path,
+            "image_path": image,
+            "detail_path": "page_url",
+            "description_path": "description",
+            "next_path": nxt,
+            "total_path": "total",
+        }
+    if result.get("images"):
+        return {"kind": "html", "items_css": "img", "next_css": 'a[rel="next"]'}
+    return {}
+
+
+def _probe_scope(
+    sc: dict[str, Any], creds: dict[str, Any]
+) -> tuple[dict[str, Any], str]:
+    ctx = preparation.current()
+    assert ctx
+    ctx.check()
+    rules = sc.get("extraction") or {}
+    ctx.consume("probes", stage="verification")
+    req = sc.get("probe_request") or {}
+    url = req.get("url") or sc["entry_url"]
+    request_args = {
+        "method": req.get("method") or "GET",
+        "body": req.get("body") or None,
+    }
+    result = sandbox_client.probe_http(
+        url,
+        **request_args,
+        headers=creds.get("headers") or {},
+        cookies=creds.get("cookies") or "",
+        extraction=rules,
+    )
+    rid = ctx.receipt("probe_http", url, result, "verification")
+    if not rules:
+        rules = _auto_rules(result)
+        if rules:
+            ctx.consume("probes", stage="verification")
+            result = sandbox_client.probe_http(
+                url,
+                **request_args,
+                headers=creds.get("headers") or {},
+                cookies=creds.get("cookies") or "",
+                extraction=rules,
+            )
+            rid = ctx.receipt("probe_http", url, result, "verification")
+    if not result.get("extracted", {}).get("items") and (
+        result.get("embedded_scripts") or result.get("extracted", {}).get("dynamic")
+    ):
+        ctx.consume("probes", stage="verification")
+        result = sandbox_client.probe_browser(
+            sc["entry_url"],
+            headers=creds.get("headers") or {},
+            cookies=creds.get("cookies") or "",
+            extraction=rules,
+        )
+        rid = ctx.receipt("probe_browser", sc["entry_url"], result, "verification")
+    result["_extraction_rules"] = rules
+    return result, rid
+
+
+def _execution_issue(result: dict[str, Any]) -> str:
+    if (
+        result.get("completion") != "complete"
+        or result.get("errors")
+        or not result.get("ok")
+        or result.get("gates")
+    ):
+        return f"执行未完整结束：{result.get('completion') or 'missing_done'}"
+    done = result.get("done")
+    if (
+        not isinstance(done, dict)
+        or not isinstance(done.get("exhausted"), bool)
+        or not isinstance(done.get("next_cursor"), str)
+    ):
+        return "缺少合法 done/exhausted/next_cursor"
+    if done["exhausted"] and done["next_cursor"]:
+        return "结束状态与后续游标矛盾"
+    return ""
+
+
+def _verify_scope(
+    site_id: str,
+    code: str,
+    sc: dict[str, Any],
+    options: dict[str, Any],
+    *,
+    cursor: str = "",
+    progress_cb=None,
+) -> dict[str, Any]:
+    ctx = preparation.current()
+    assert ctx
+    creds = config.site_credentials(site_id)
+    source, rid = _probe_scope(sc, creds)
+    issues = []
+    facts = source.get("extracted") or {}
+    if not 200 <= int(source.get("status") or 0) < 400:
+        issues.append("栏目探测未成功")
+    if facts.get("error") or facts.get("truncated") or not facts.get("items"):
+        issues.append("缺少可核对的栏目条目来源，需补充 extraction 或详情/API 探测")
+
+    def run(cur):
+        ctx.check()
+        return sandbox_client.run_script(
+            code,
+            entry_url=sc["entry_url"],
+            scope_key=sc["scope_key"],
+            cursor=cur,
+            max_pages=1,
+            max_items=0,
+            hard_item_limit=1000,
+            mode="trial",
+            max_image_bytes=options["max_image_mib"] * constants.MIB,
+            headers=creds.get("headers") or {},
+            cookies=creds.get("cookies") or "",
+            timeout_seconds=60,
+            verify_trial_samples=False,
+        )
+
+    if progress_cb:
+        progress_cb(
+            "verify_run1",
+            f"正在验收栏目「{sc.get('label') or sc['scope_key']}」首轮页面",
+            None,
+            None,
+            None,
+        )
+    first = run(cursor)
+    issue = _execution_issue(first)
+    if issue:
+        issues.append(issue)
+    items = [e for e in first.get("events", []) if e.get("event") == "item"]
+    done = first.get("done") or {}
+    if not items:
+        issues.append("首轮没有图片条目")
+    if progress_cb:
+        progress_cb(
+            "verify_samples", "正在核对样图下载、清晰度和来源对应关系", None, None, None
+        )
+    checks = _check_samples(
+        items,
+        options=options,
+        creds_headers=creds.get("headers") or {},
+        creds_cookies=creds.get("cookies") or "",
+    )
+    valid = sum(bool(c.get("valid")) for c in checks)
+    minimum = 1 if facts.get("terminal") and facts.get("count") == 1 else 2
+    if valid < minimum:
+        issues.append(f"有效且不同的样图不足 {minimum} 张")
+
+    source_items = facts.get("items") or []
+    source_images = {i["image_url"] for i in source_items if i.get("image_url")}
+
+    def matches(src, output):
+        if src.get("image_url") and src["image_url"] == (
+            output.get("image_url") or output.get("source_url")
+        ):
+            return True
+        detail = src.get("page_url")
+        return bool(
+            detail and detail != sc["entry_url"] and output.get("page_url") == detail
+        )
+
+    missing = [src for src in source_items if not any(matches(src, i) for i in items)]
+    if missing:
+        issues.append(
+            f"来源中有 {len(missing)} 个图片条目未对应输出（或仍需详情原图证据）"
+        )
+    # Verify full-resolution/detail transformations against independently probed detail pages.
+    extra = [i for i in items[:5] if i.get("image_url") not in source_images]
+    source_details = {i.get("page_url") for i in source_items if i.get("page_url")}
+    detail_descriptions = {}
+    for item in extra:
+        detail_url = item.get("page_url")
+        if not detail_url or detail_url not in source_details:
+            issues.append("样图未对应来源图片或详情页")
+            continue
+        ctx.consume("probes", stage="verification")
+        detail = sandbox_client.probe_http(
+            detail_url,
+            headers=creds.get("headers") or {},
+            cookies=creds.get("cookies") or "",
+        )
+        ctx.receipt("probe_http", detail_url, detail, "verification_detail")
+        for image in detail.get("images", []):
+            if (image.get("src") or image.get("url")) == item.get(
+                "image_url"
+            ) and image.get("description"):
+                detail_descriptions[item["image_url"]] = image["description"]
+        detail_json = None
+        try:
+            detail_json = json.loads(detail.get("json_preview") or "null")
+            if (
+                isinstance(detail_json, dict)
+                and detail_json.get("image_url") == item.get("image_url")
+                and isinstance(detail_json.get("description"), str)
+            ):
+                detail_descriptions[item["image_url"]] = detail_json["description"]
+        except ValueError:
+            pass
+        from urllib.parse import urljoin
+
+        links = (
+            {x.get("url") for x in detail.get("images", [])}
+            | {x.get("url") for x in detail.get("links", [])}
+            | set(detail.get("meta_images", []))
+        )
+        links |= {x.get("src") for x in detail.get("images", [])}
+        if isinstance(detail_json, dict) and isinstance(
+            detail_json.get("image_url"), str
+        ):
+            links.add(detail_json["image_url"])
+        if detail.get("image_info", {}).get("valid") and detail.get(
+            "final_url"
+        ) == item.get("image_url"):
+            links.add(item["image_url"])
+        if item.get("image_url") not in {urljoin(detail_url, u) for u in links if u}:
+            issues.append("详情页未证实样图原图链接")
+    desc_stats = summarize_item_contexts(items)
+    independently_described = {
+        s.get("image_url"): s.get("description")
+        for s in source_items
+        if s.get("image_url") and s.get("description")
+    }
+    independently_described.update(detail_descriptions)
+    for observed in source.get("images", []):
+        if observed.get("description"):
+            independently_described[observed.get("src") or observed.get("url")] = (
+                observed["description"]
+            )
+
+    def same_description(a, b):
+        return (
+            re.sub(r"\s+", " ", str(a or "")).strip()[:1000]
+            == re.sub(r"\s+", " ", str(b or "")).strip()[:1000]
+        )
+
+    for src in source_items[:5]:
+        matched_items = [i for i in items if matches(src, i)]
+        if src.get("description") and not any(
+            i.get("description")
+            and (i.get("description_meta") or {}).get("source_url")
+            and (
+                same_description(i["description"], src["description"])
+                or same_description(
+                    i["description"], detail_descriptions.get(i.get("image_url"))
+                )
+            )
+            for i in matched_items
+        ):
+            issues.append("来源逐图说明缺失或对应关系不符")
+    for i in items[:5]:
+        if i.get("description"):
+            meta = i.get("description_meta") or {}
+            if str(i.get("description") or "")[:1000] != str(
+                independently_described.get(i.get("image_url")) or ""
+            )[:1000] and not any(
+                s.get("description") == str(i.get("description") or "")[:1000]
+                and matches(s, i)
+                for s in source_items
+            ):
+                issues.append("输出说明缺少独立来源对应证据")
+            if meta.get("source_url") not in {
+                i.get("page_url"),
+                sc["entry_url"],
+                source.get("final_url"),
+            } or meta.get("match_method") not in {
+                "same_figure",
+                "same_detail",
+                "same_api_record",
+                "same_item",
+                "same_image",
+            }:
+                issues.append("说明缺少可信的逐图对应元数据")
+
+    resume = {"tested": False, "passed": False, "reason": "尚未证明分页推进或终止"}
+    second_items = []
+    nxt = str(done.get("next_cursor") or "")
+    if not issue and not done.get("exhausted") and nxt and nxt != cursor:
+        if progress_cb:
+            progress_cb(
+                "verify_cursor", "正在验证下一页游标和新增条目", None, None, None
+            )
+        second = run(nxt)
+        second_items = [e for e in second.get("events", []) if e.get("event") == "item"]
+        second_issue = _execution_issue(second)
+        new_keys = (
+            {_item_identity(i) for i in second_items}
+            - {_item_identity(i) for i in items}
+            - {""}
+        )
+        d2 = second.get("done") or {}
+        reason = second_issue or (
+            "续采没有新增条目"
+            if not new_keys
+            else (
+                "续采游标未推进"
+                if d2.get("next_cursor") in {nxt, cursor} and not d2.get("exhausted")
+                else ""
+            )
+        )
+        if not reason:
+            pages2 = [
+                e
+                for e in second.get("events", [])
+                if e.get("event") == "page" and e.get("url")
+            ]
+            if not pages2:
+                reason = "续采未报告实际页面"
+            else:
+                event = pages2[0]
+                independent, _ = _probe_scope(
+                    {
+                        **sc,
+                        "entry_url": event["url"],
+                        "extraction": source.get("_extraction_rules"),
+                        "probe_request": {
+                            "url": event["url"],
+                            "method": event.get("request_method") or "GET",
+                            "body": event.get("request_body") or "",
+                        },
+                    },
+                    creds,
+                )
+                facts2 = independent.get("extracted") or {}
+                observed2 = {
+                    s.get("image_url")
+                    for s in facts2.get("items", [])
+                    if s.get("image_url")
+                }
+                output2 = {i.get("image_url") for i in second_items}
+                if (
+                    facts2.get("truncated")
+                    or not facts2.get("items")
+                    or not 200 <= int(independent.get("status") or 0) < 400
+                ):
+                    reason = "缺少续采页面的独立来源证据"
+                elif observed2 and not observed2.issubset(output2):
+                    reason = "续采条目未覆盖对应来源页面"
+                elif d2.get("exhausted") and (
+                    not facts2.get("terminal")
+                    or facts2.get("count") != len(second_items)
+                ):
+                    reason = "续采声明结束但来源未证实终止"
+        resume = {
+            "tested": True,
+            "passed": not bool(reason),
+            "reason": reason or f"续采新增 {len(new_keys)} 条，且来源页面已核对",
+        }
+    elif not issue and done.get("exhausted"):
+        terminal = (
+            bool(facts.get("terminal"))
+            and not missing
+            and int(facts.get("count") or 0) == len(items)
+        )
+        resume = {
+            "tested": True,
+            "passed": terminal,
+            "reason": "来源独立证实终止且条目对应"
+            if terminal
+            else "exhausted=True 缺少来源终止或完整条目依据",
+        }
+    if not resume["passed"]:
+        issues.append(resume["reason"])
+    pages = {
+        str(e.get("url"))
+        for e in first.get("events", [])
+        if e.get("event") == "page" and e.get("url")
+    }
+    if not pages:
+        issues.append("脚本未报告实际页面")
+    return {
+        "scope_key": sc["scope_key"],
+        "label": sc.get("label", ""),
+        "entry_url": sc["entry_url"],
+        "evidence_id": rid,
+        "passed": not issues,
+        "issues": list(dict.fromkeys(issues)),
+        "completion": first.get("completion"),
+        "run1_items": len(items),
+        "run1_pages": len(pages),
+        "run1_exhausted": bool(done.get("exhausted")),
+        "run1_next_cursor": nxt,
+        "run2_items": len(second_items),
+        "sample_checks": checks,
+        "valid_sample_count": valid,
+        "description_stats": desc_stats,
+        "cursor_resume_check": resume,
+    }
+
+
+@preparation.prepared
 def dry_run_verify_script(
     site_id: str,
     *,
@@ -89,125 +645,162 @@ def dry_run_verify_script(
     scope_key: str = "default",
     cursor: str = "",
     progress_cb: Callable[..., None] | None = None,
+    manifest: dict[str, Any] | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
-    """Run strict dry-run verification without mutating active adapter unless requested."""
     sandbox_client.validate_script(script_code)
-
+    ctx = preparation.current()
+    assert ctx
+    ctx.phase = "verification"
     with db_session() as db:
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
             raise BusinessError(404, "站点不存在")
-        first_scope = db.scalar(select(SiteScope).where(SiteScope.site_id == site_id).order_by(SiteScope.created_at))
-        target_url = (entry_url or (first_scope.entry_url if first_scope else "") or site.canonical_url or site.entry_url).strip()
-        est_total = site.estimated_total
-
-    creds = config.site_credentials(site_id)
-    creds_headers = creds.get("headers") if isinstance(creds.get("headers"), dict) else {}
-    creds_cookies = str(creds.get("cookies") or "")
-    options = config.collector_options()
-
-    # Run 1: Trial slice (up to 2 pages, 15 items)
-    if progress_cb:
-        progress_cb("verify_run1", "四重验证 1/4：正在沙盒试采第 1 轮页面...", 1, 4, None)
-    run1 = sandbox_client.run_script(
-        script_code,
-        entry_url=target_url,
-        scope_key=scope_key,
-        cursor=cursor,
-        max_pages=2,
-        max_items=15,
-        mode="trial",
-        max_image_bytes=options["max_image_mib"] * constants.MIB,
-        headers=creds_headers,
-        cookies=creds_cookies,
-        timeout_seconds=90,
-        verify_trial_samples=False,
-    )
-    if run1.get("gates"):
-        gate = run1["gates"][0]
-        raise BusinessError(409, f"试采触发访问门禁（{gate.get('reason')}）：{gate.get('message')}")
-    items1 = [ev for ev in (run1.get("events") or []) if ev.get("event") == "item"]
-    pages1 = [ev for ev in (run1.get("events") or []) if ev.get("event") == "page"]
-    done1 = run1.get("done") or {}
-
-    if not items1:
-        errs = run1.get("errors") or []
-        detail = errs[0].get("message") if errs else (run1.get("stderr") or "").strip()[:400]
-        raise BusinessError(422, f"脚本试采未产出任何条目：{detail or '0 items'}")
-
-    if progress_cb:
-        progress_cb("verify_samples", f"四重验证 2/4：正在下载并质检 {min(len(items1), 5)} 个样本图片...", 2, 4, None)
-    sample_checks = _check_samples(items1, options=options, creds_headers=creds_headers, creds_cookies=creds_cookies, limit=5)
-    valid_samples = [s for s in sample_checks if s["valid"]]
-
-    # Run 2: Cursor Resume Check when Run 1 produced a next_cursor and did not exhaust
-    next_cursor = str(done1.get("next_cursor") or "").strip()
-    exhausted1 = bool(done1.get("exhausted"))
-    cursor_test = {"tested": False, "passed": True, "reason": "首轮已标记全部完成或无后续游标"}
-    items2: list[dict[str, Any]] = []
-
-    if not exhausted1 and next_cursor and next_cursor != cursor:
-        cursor_test["tested"] = True
-        if progress_cb:
-            progress_cb("verify_cursor", "四重验证 3/4：正在校验 Cursor 断点续采语义...", 3, 4, None)
-        run2 = sandbox_client.run_script(
-            script_code,
-            entry_url=target_url,
-            scope_key=scope_key,
-            cursor=next_cursor,
-            max_pages=2,
-            max_items=15,
-            mode="trial",
-            max_image_bytes=options["max_image_mib"] * constants.MIB,
-            headers=creds_headers,
-            cookies=creds_cookies,
-            timeout_seconds=90,
-            verify_trial_samples=False,
-        )
-        items2 = [ev for ev in (run2.get("events") or []) if ev.get("event") == "item"]
-        keys1 = {_item_identity(i) for i in items1 if _item_identity(i)}
-        keys2 = {_item_identity(i) for i in items2 if _item_identity(i)}
-        new_keys = keys2 - keys1
-        done2 = run2.get("done") or {}
-        if not items2:
-            cursor_test.update(passed=False, reason="传入 next_cursor 续采后返回 0 条数据")
-        elif not new_keys:
-            cursor_test.update(passed=False, reason="传入 next_cursor 续采后返回内容与第 1 轮完全重复，断点未推进")
-        elif done2.get("next_cursor") == next_cursor and not done2.get("exhausted"):
-            cursor_test.update(passed=False, reason="续采后 next_cursor 原地踏步，存在死循环风险")
-        else:
-            cursor_test.update(passed=True, reason=f"断点续采新增 {len(new_keys)} 条不重复条目", next_cursor=done2.get("next_cursor", ""))
-    elif exhausted1 and est_total >= 50 and len(items1) < min(15, int(est_total * 0.2)):
-        cursor_test = {
-            "tested": True,
-            "passed": False,
-            "reason": f"站点预估有 {est_total} 条，但脚本首轮即返回 exhausted=True 且仅产出 {len(items1)} 条",
+        targets = _scope_targets(db, site, manifest)
+        fingerprint = target_fingerprint(site, targets)
+    selected, issues = select_scopes(targets, ctx.options)
+    if not full:
+        issues = []
+        selected = [
+            {
+                "scope_key": scope_key,
+                "label": "指定试跑",
+                "entry_url": entry_url
+                or (targets[0]["entry_url"] if targets else site.entry_url),
+                **({"extraction": targets[0].get("extraction")} if targets else {}),
+            }
+        ]
+    rows = []
+    for sc in selected:
+        try:
+            rows.append(
+                _verify_scope(
+                    site_id,
+                    script_code,
+                    sc,
+                    ctx.options,
+                    cursor=cursor if not full else "",
+                    progress_cb=progress_cb,
+                )
+            )
+        except jobs.repository.LeaseLost:
+            raise
+        except Exception as exc:
+            rows.append(
+                {
+                    "scope_key": sc["scope_key"],
+                    "entry_url": sc["entry_url"],
+                    "passed": False,
+                    "issues": [str(getattr(exc, "detail", exc))],
+                }
+            )
+            if getattr(exc, "status_code", None) == 408:
+                issues.append("达到任务时间预算，验收未完成")
+                break
+        ctx.verification = {
+            "scope_results": rows,
+            "issues": issues,
+            "total_scopes": len(targets),
+            "selected_scopes": len(selected),
         }
-
-    # Check multi-page uniqueness within run1 if multiple pages emitted
-    page_urls1 = [str(p.get("url") or "") for p in pages1 if p.get("url")]
-    distinct_pages = len(set(page_urls1))
-
-    passed = bool(valid_samples) and cursor_test["passed"]
-    verification_status = "verified" if passed else ("suspect" if valid_samples and not cursor_test["passed"] else "draft")
-
+        ctx.persist()
+    passed = (
+        bool(rows)
+        and len(rows) == len(selected)
+        and all(r["passed"] for r in rows)
+        and not issues
+    )
+    # Preserve old top-level report fields for existing clients, with the multi-scope result authoritative.
     report = {
+        **(rows[0] if rows else {}),
+        "schema_version": 2,
+        "policy_version": 2,
+        "script_sha256": hashlib.sha256(script_code.encode()).hexdigest(),
+        "target_fingerprint": fingerprint,
+        "full_verification": full,
         "ast_ok": True,
-        "entry_url": target_url,
-        "run1_items": len(items1),
-        "run1_pages": distinct_pages or len(pages1),
-        "run1_exhausted": exhausted1,
-        "run1_next_cursor": next_cursor,
-        "run2_items": len(items2),
-        "sample_checks": sample_checks,
-        "description_stats": summarize_item_contexts(items1),
-        "valid_sample_count": len(valid_samples),
-        "cursor_resume_check": cursor_test,
-        "verification_status": verification_status,
+        "scope_results": rows,
+        "issues": issues,
+        "total_scopes": len(targets),
+        "selected_scopes": len(selected),
+        "verified_scopes": sum(r["passed"] for r in rows),
+        "untested_scopes": [s["scope_key"] for s in targets if s not in selected],
+        "verification_status": "verified"
+        if passed
+        else ("suspect" if any(r.get("valid_sample_count") for r in rows) else "draft"),
     }
+    ctx.verification = report
+    ctx.persist()
     return report
 
 
+def require_activation(db, site: Site, ad: SiteAdapter) -> None:
+    jobs.verify_lease(db)
+    report = ad.verification_report_json or {}
+    sha = hashlib.sha256(ad.script_code.encode()).hexdigest()
+    if (
+        not ad.enabled
+        or ad.verification_policy_version != 2
+        or ad.verification_status != "verified"
+        or report.get("policy_version") != 2
+        or not report.get("full_verification")
+        or report.get("script_sha256") != sha
+        or ad.script_sha256 != sha
+    ):
+        raise BusinessError(409, "此版本尚未通过当前完整验收，请先复验")
+    targets = _scope_targets(db, site, ad.manifest_json)
+    if report.get("target_fingerprint") != target_fingerprint(site, targets):
+        raise BusinessError(409, "入口或栏目已变化，请重新验收此版本")
+    if (
+        not report.get("scope_results")
+        or not all(r.get("passed") for r in report["scope_results"])
+        or report.get("issues")
+    ):
+        raise BusinessError(409, "验收证据不足，不能激活")
+    ctx = preparation.current()
+    if ctx:
+        ctx.check()
+        if site.active_adapter_id != ctx.initial_active_adapter_id:
+            raise BusinessError(409, "当前活动版本已变化，请重新确认激活")
+
+
+def apply_manifest(db, site: Site, manifest: dict[str, Any]) -> None:
+    existing = {
+        s.scope_key: s
+        for s in db.scalars(select(SiteScope).where(SiteScope.site_id == site.id)).all()
+    }
+    for raw in manifest.get("scopes", []):
+        key = str(raw.get("scope_key") or "")
+        if not key or not raw.get("entry_url"):
+            continue
+        url = url_utils.normalized_url(raw["entry_url"], strip_tracking=False)
+        if key in existing:
+            sc = existing[key]
+            sc.label = str(raw.get("label") or key)[:200]
+            sc.entry_url = url
+            sc.estimated_items = max(0, int(raw.get("estimated_items") or 0))
+            sc.updated_at = utcnow()
+        else:
+            db.add(
+                SiteScope(
+                    id=str(uuid4()),
+                    site_id=site.id,
+                    scope_key=key[:150],
+                    label=str(raw.get("label") or key)[:200],
+                    entry_url=url,
+                    estimated_items=max(0, int(raw.get("estimated_items") or 0)),
+                    status="pending",
+                )
+            )
+    site.estimated_total = max(
+        site.estimated_total, int(manifest.get("estimated_total") or 0)
+    )
+    site.extra_hosts = sorted(
+        set(site.extra_hosts + list(manifest.get("media_hosts") or []))
+    )
+
+
+@preparation.prepared
 def verify_and_save_script(
     site_id: str,
     *,
@@ -218,68 +811,69 @@ def verify_and_save_script(
     fallback_script: str = "",
     activate_on_pass: bool = True,
     progress_cb: Callable[..., None] | None = None,
+    existing_adapter_id: str | None = None,
 ) -> dict[str, Any]:
-    report = dry_run_verify_script(site_id, script_code=script_code, progress_cb=progress_cb)
-    chosen_code = script_code
-    if report["verification_status"] == "draft" and fallback_script and fallback_script != script_code:
-        try:
-            if progress_cb:
-                progress_cb("verify_run1", "主脚本样本未达标，正在验证候选历史脚本...", 1, 4, None)
-            fallback_report = dry_run_verify_script(site_id, script_code=fallback_script, progress_cb=progress_cb)
-            if fallback_report["valid_sample_count"] > report["valid_sample_count"]:
-                chosen_code = fallback_script
-                report = fallback_report
-        except Exception:
-            pass
+    # Save a reviewable candidate before network verification; failed and timed-out versions survive.
+    from ..sites.adapters import save_adapter_version
 
-    ver_status = report["verification_status"]
-    if ver_status == "draft":
-        reasons = "; ".join(s["reason"] for s in report["sample_checks"] if s.get("reason"))
-        raise BusinessError(422, f"脚本试采样本未通过图片下载或质量验证：{reasons or '无合格样图'}")
-
-    if progress_cb:
-        progress_cb("saving", "四重验证 4/4：正在保存脚本版本并更新站点状态...", 4, 4, None)
-    sha = hashlib.sha256(chosen_code.encode("utf-8")).hexdigest()
+    ctx = preparation.current()
+    assert ctx
+    if existing_adapter_id:
+        with db_session() as db:
+            ad = db.get(SiteAdapter, existing_adapter_id)
+            if not ad or ad.site_id != site_id or ad.script_code != script_code:
+                raise BusinessError(409, "复验版本不匹配")
+        candidate = {"id": ad.id, "version": ad.version}
+    else:
+        candidate = save_adapter_version(
+            site_id,
+            script_code=script_code,
+            strategy_summary=strategy_summary,
+            origin=origin,
+            manifest=manifest,
+        )
+    ctx.adapter_id = candidate["id"]
+    ctx.manifest = manifest or {}
+    ctx.persist()
+    report = dry_run_verify_script(
+        site_id,
+        script_code=script_code,
+        manifest=manifest,
+        full=True,
+        progress_cb=progress_cb,
+    )
+    status = report["verification_status"]
     with db_session() as db:
         advisory_lock(db, f"site:{site_id}")
         jobs.verify_lease(db)
         site = db.get(Site, site_id)
-        if not site or site.deleted_at is not None:
-            raise BusinessError(404, "站点不存在")
-        max_ver = db.scalar(select(func.coalesce(func.max(SiteAdapter.version), 0)).where(SiteAdapter.site_id == site_id)) or 0
-        ad = SiteAdapter(
-            id=str(uuid4()),
-            site_id=site_id,
-            version=max_ver + 1,
-            origin=origin,
-            manifest_json=manifest or {},
-            script_code=chosen_code,
-            script_sha256=sha,
-            strategy_summary=strategy_summary,
-            verification_status=ver_status,
-            verification_report_json=report,
-            enabled=True,
-        )
-        db.add(ad)
-        db.flush()
-        if activate_on_pass and ver_status == "verified":
+        ad = db.get(SiteAdapter, candidate["id"])
+        if not site or site.deleted_at is not None or not ad:
+            raise BusinessError(404, "站点或候选脚本不存在")
+        ad.verification_status = status
+        ad.verification_policy_version = 2
+        ad.verification_report_json = preparation.compact(report)
+        active = False
+        if activate_on_pass and status == "verified":
+            require_activation(db, site, ad)
+            apply_manifest(db, site, ad.manifest_json or {})
             site.active_adapter_id = ad.id
-            if site.collection_status in {"discovered", "mapped", "blocked", "suspect_incomplete"}:
-                site.collection_status = "script_ready"
-                site.exhaustion_reason = ""
+            site.collection_status = "script_ready"
             site.last_error = ""
-            site.updated_at = utcnow()
-        elif ver_status == "suspect":
-            site.active_adapter_id = ad.id
-            site.collection_status = "suspect_incomplete"
-            site.exhaustion_reason = "script_verification_suspect"
-            site.last_error = report["cursor_resume_check"]["reason"]
-            site.updated_at = utcnow()
-
+            site.exhaustion_reason = ""
+            site.needs_coverage_check = False
+            active = True
+        elif status != "verified":
+            site.needs_coverage_check = True
+        site.updated_at = utcnow()
         return {
             "adapter_id": ad.id,
             "version": ad.version,
-            "verification_status": ver_status,
+            "verification_status": status,
+            "activated": active,
             "report": report,
             "site_status": site.collection_status,
+            "stop_reason": ""
+            if status == "verified"
+            else "候选未通过完整验收，当前版本继续运行",
         }

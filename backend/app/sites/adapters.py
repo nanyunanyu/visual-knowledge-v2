@@ -8,10 +8,11 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
-from ..collection import sandbox_client
+from ..collection import sandbox_client, verifier
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Site, SiteAdapter
 from ..errors import BusinessError
+from .. import jobs
 
 
 class AdapterDraftInput(BaseModel):
@@ -46,6 +47,7 @@ def save_adapter_version(
     sha = hashlib.sha256(script_code.encode("utf-8")).hexdigest()
     with db_session() as db:
         advisory_lock(db, f"site:{site_id}")
+        jobs.verify_lease(db)
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
             raise BusinessError(404, "站点不存在")
@@ -66,6 +68,8 @@ def save_adapter_version(
         db.add(ad)
         db.flush()
         if activate:
+            verifier.require_activation(db, site, ad)
+            verifier.apply_manifest(db, site, ad.manifest_json)
             site.active_adapter_id = ad.id
             if site.collection_status in {"discovered", "mapped", "blocked", "suspect_incomplete"}:
                 site.collection_status = "script_ready"
@@ -101,8 +105,8 @@ def activate_adapter(site_id: str, adapter_id: str) -> dict[str, Any]:
         ad = db.get(SiteAdapter, adapter_id)
         if not site or site.deleted_at is not None or not ad or ad.site_id != site_id:
             raise BusinessError(404, "站点或脚本版本不存在")
-        if not ad.enabled:
-            raise BusinessError(409, "请先启用该脚本版本再设为当前版本")
+        verifier.require_activation(db, site, ad)
+        verifier.apply_manifest(db, site, ad.manifest_json)
         site.active_adapter_id = ad.id
         if site.collection_status in {"discovered", "mapped"}:
             site.collection_status = "script_ready"

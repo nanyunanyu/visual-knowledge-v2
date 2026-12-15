@@ -182,6 +182,7 @@ _SPECS: tuple[PromptSpec, ...] = (
         description="采集工程师子 Agent 在写脚本前，先探测网站全貌、分页/API/分类结构与预估总图量。",
         default=(
             "你是专业图库站点盘点工程师。请使用 `probe_http` 和 `probe_browser` 彻底摸清目标网站的内容结构，但先不要编写完整采集脚本。\n"
+            "必须真实调用探测工具，使用工具返回的 evidence_id 填写 evidence_ids；按实际页面/API 提供各栏目的 structure_key 与 extraction 提取规则。覆盖不足应报告缺项。\n"
             "你需要确认并输出：\n"
             "1. 站点真实类型（静态HTML相册 / Next.js/SPA 接口 / MediaWiki或REST API / Sitemap / 需两跳进详情页抓原图）。同时检查每张图片是否有可可靠对应的 figcaption、详情页说明或 API 描述。\n"
             "2. 站点下的子分类/频道/栏目清单（scopes）：若网站按学科、类别或集合分页组织，必须列出所有有价值的公开子入口，避免后续脚本只采了首页一个栏目。\n"
@@ -198,6 +199,7 @@ _SPECS: tuple[PromptSpec, ...] = (
         description="基于站点盘点清单编写支持多 Scope、多页推进和准确 Cursor 断点续采的脚本。",
         default=(
             "你是专业视觉知识图库的采集工程师子 Agent。请严格依据站点盘点清单与探测工具结果，编写可覆盖全站、可准确断点续采的 Python/Playwright 脚本。\n"
+            "最终代码必须经过工具试跑，并在 evidence_ids 中引用当前真实探测凭据。不得凭缺少游标宣称采完；验收失败按具体栏目补探测和修正。\n"
             "工作步骤：\n"
             "1. 必须先核对入口与下级分页/API 接口结构，确保脚本能覆盖所有规划的子目录或分页，不要只采第 1 页就结束。\n"
             "2. `collect(ctx)` 每次只推进 `ctx['max_pages']` 页或遇到 `ctx['max_items']` 停止时，必须输出 `{\"event\": \"done\", \"next_cursor\": \"...\", \"exhausted\": false}`；仅当该入口确实遍历到最后一页且再无更多数据时才输出 `exhausted: true`。\n"

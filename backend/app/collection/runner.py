@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .. import config, constants, jobs
@@ -19,7 +19,7 @@ from ..db import advisory_lock, db_session, utcnow
 from ..db.models import CollectionRun, CollectionRunEvent, Site, SiteAdapter, SiteScope, SiteScopePage, SiteSeenItem
 from ..errors import BusinessError
 from ..sites import service as site_service, url_utils
-from . import ingest, mapper, sandbox_client, script_author
+from . import ingest, mapper, sandbox_client, script_author, verifier
 
 logger = logging.getLogger(__name__)
 
@@ -171,10 +171,12 @@ def cancel_site_job(job_id: str) -> dict[str, Any]:
         if job.kind == "site_collect" and job.run_id:
             run_id = job.run_id
         else:
-            if job.kind not in {"site_map", "site_author"}:
+            if job.kind not in {"site_map", "site_author", "site_verify"}:
                 raise BusinessError(409, "该任务类型不支持在此取消")
             ok = jobs.cancel(db, job_id, running=True)
             if ok:
+                from ..db.models import PreparationReport
+                db.execute(update(PreparationReport).where(PreparationReport.job_id == job_id, PreparationReport.status == "running").values(status="cancelled", updated_at=utcnow()))
                 db.execute(delete(jobs.repository.JobOutbox).where(jobs.repository.JobOutbox.job_id == job_id))
             return {"ok": True, "status": "cancelled" if ok else job.status}
     return cancel_run(run_id)
@@ -765,21 +767,18 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
                 last_prep_stage = stage
                 _log_run_event(run_id, stage, "running", detail)
 
-        _log_run_event(run_id, "map", "running", "站点尚无脚本，先执行结构盘点")
-        map_res = mapper.map_site(site_id, progress_cb=_prep_progress)
-        if map_res.get("merged_into"):
+        _log_run_event(run_id, "author", "running", "站点尚无脚本，开始盘点、编写和验收")
+        auth_res = script_author.author_site_script(site_id, progress_cb=_prep_progress)
+        if auth_res.get("merged_into"):
             with db_session() as db:
                 r = db.get(CollectionRun, run_id)
                 if r:
                     r.status = "succeeded"
-                    r.summary = f"入口与已登记站点 {map_res['merged_into']} 一致"
+                    r.summary = f"入口与已登记站点 {auth_res['merged_into']} 一致"
                     r.finished_at = utcnow()
-            return map_res
-        if map_res.get("status") == "blocked":
-            raise BusinessError(409, "站点在盘点阶段受阻")
-
-        _log_run_event(run_id, "author", "running", "盘点完成，开始生成并严格验证采集脚本")
-        auth_res = script_author.author_site_script(site_id, manifest=map_res.get("manifest"), progress_cb=_prep_progress)
+            return auth_res
+        if not auth_res.get("activated"):
+            raise BusinessError(422, "候选未通过完整验收，已保留脚本和准备报告")
         adapter_id = auth_res["adapter_id"]
 
     with db_session() as db:
@@ -973,7 +972,28 @@ def _handle_site_collect(job: dict[str, Any]):
         return "cancelled", "运行已取消", None
 
 
+def queue_adapter_verification(site_id: str, adapter_id: str, *, activate_on_pass: bool = False) -> dict[str, Any]:
+    with db_session() as db:
+        advisory_lock(db, f"site:{site_id}")
+        site = db.get(Site, site_id)
+        adapter = db.get(SiteAdapter, adapter_id)
+        if not site or site.deleted_at is not None or not adapter or adapter.site_id != site_id:
+            raise BusinessError(404, "站点或脚本版本不存在")
+        job_id = jobs.submit(db, "site_verify", scope=f"site:{site_id}", site_id=site_id, payload={"adapter_id": adapter_id, "activate_on_pass": activate_on_pass})
+        return {"job_id": job_id, "site_id": site_id, "status": "queued"}
+
+
+def _handle_site_verify(job: dict[str, Any]):
+    with db_session() as db:
+        ad = db.get(SiteAdapter, job["payload"]["adapter_id"])
+        if not ad or ad.site_id != job["site_id"]:
+            raise BusinessError(404, "脚本版本不存在")
+    res = verifier.verify_and_save_script(job["site_id"], script_code=ad.script_code, strategy_summary=ad.strategy_summary, origin=ad.origin, manifest=ad.manifest_json, existing_adapter_id=ad.id, activate_on_pass=bool(job["payload"].get("activate_on_pass")), progress_cb=_job_progress_reporter)
+    return "completed", "", res
+
+
 def register_jobs() -> None:
     jobs.register("site_map", _handle_site_map)
     jobs.register("site_author", _handle_site_author)
+    jobs.register("site_verify", _handle_site_verify)
     jobs.register("site_collect", _handle_site_collect)

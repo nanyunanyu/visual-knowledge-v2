@@ -4,17 +4,14 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from typing import Any
-from uuid import uuid4
-
-from sqlalchemy import select
 
 from .. import config, jobs, prompts
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import Site, SiteAlias, SiteScope
+from ..db.models import Site, SiteAlias
 from ..errors import BusinessError
 from ..llm import agent as llm_agent
 from ..sites import url_utils
-from . import sandbox_client
+from . import sandbox_client, preparation
 
 
 def probe_canonical_entry(entry_url: str, credentials: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -54,6 +51,7 @@ def _register_aliases_and_merge(site_id: str, probe: dict[str, Any]) -> str:
 
     with db_session() as db:
         advisory_lock(db, "sites-catalog", f"site:{site_id}")
+        jobs.verify_lease(db)
         for alias_url in candidates:
             existing = db.get(SiteAlias, alias_url)
             if existing and existing.site_id != site_id:
@@ -73,7 +71,11 @@ def _register_aliases_and_merge(site_id: str, probe: dict[str, Any]) -> str:
     return site_id
 
 
+@preparation.prepared
 def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) -> dict[str, Any]:
+    ctx = preparation.current()
+    assert ctx
+    ctx.phase = "mapping"
     with db_session() as db:
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
@@ -100,7 +102,13 @@ def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) ->
     if progress_cb:
         progress_cb("probe", "正在探测站点入口与规范 URL...", 0, 22, None)
     creds = config.site_credentials(site_id)
-    probe = probe_canonical_entry(entry_url, creds)
+    ctx.consume("probes", stage="mapping")
+    info = sandbox_client.probe_http(entry_url, headers=creds.get("headers") or {}, cookies=creds.get("cookies") or "")
+    initial_id = ctx.receipt("probe_http", entry_url, info, "mapping")
+    probe = {k: info.get(k) for k in ("final_url", "canonical_url", "license_url", "title", "total_hints")}
+    if probe.get("canonical_url") and url_utils.url_host(probe["canonical_url"]) != url_utils.url_host(probe.get("final_url") or entry_url):
+        probe["canonical_url"] = ""
+    probe["evidence_id"] = initial_id
     owner_id = _register_aliases_and_merge(site_id, probe)
     if owner_id != site_id:
         return {"merged_into": owner_id, "site_id": site_id}
@@ -124,81 +132,21 @@ def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) ->
         stage="mapping",
     )
 
+    ctx.validate_refs(manifest.get("evidence_ids") or [], successful=manifest.get("status") == "ready")
+    for scope in manifest.get("scopes") or []:
+        if scope.get("evidence_ids"):
+            ctx.validate_refs(scope["evidence_ids"])
+    manifest["entry_url"] = entry_url
+    ctx.manifest = manifest
+    ctx.persist()
+    if manifest.get("status") != "ready":
+        return {"site_id": site_id, "status": "blocked", "manifest": manifest}
     if progress_cb:
-        progress_cb("saving", "正在保存站点结构与采集域 Scopes...", None, None, None)
-    status = manifest.get("status")
-    notes = str(manifest.get("notes") or "").strip()
+        progress_cb("saving", "已保存候选盘点，栏目将在验收激活后合并", None, None, None)
     with db_session() as db:
-        advisory_lock(db, f"site:{site_id}")
         jobs.verify_lease(db)
         site = db.get(Site, site_id)
-        if not site:
-            raise BusinessError(404, "站点不存在")
-        if status == "manual":
-            site.collection_status = "blocked"
-            site.exhaustion_reason = "gate_manual"
-            site.last_error = f"存在登录、验证码或付费门槛：{notes or '需人工或凭据'}"
-            site.updated_at = utcnow()
-            return {"site_id": site_id, "status": "blocked", "manifest": manifest}
-        if status == "no_images":
-            site.collection_status = "blocked"
-            site.exhaustion_reason = "no_images_found"
-            site.last_error = f"盘点未发现可采集 JPEG/PNG 图片：{notes or '无图库内容'}"
-            site.updated_at = utcnow()
-            return {"site_id": site_id, "status": "blocked", "manifest": manifest}
-
-        est_total = max(0, int(manifest.get("estimated_total") or 0))
-        if est_total > 0:
-            site.estimated_total = est_total
-        hosts = sorted(
-            {
-                *(str(h).strip().lower().rstrip(".") for h in (manifest.get("media_hosts") or []) if str(h).strip()),
-                *site.extra_hosts,
-                url_utils.url_host(entry_url),
-            }
-            - {""}
-        )
-        site.extra_hosts = hosts
-
-        scopes_data = manifest.get("scopes") or []
-        if not scopes_data:
-            scopes_data = [{"scope_key": "default", "label": "默认全站入口", "entry_url": entry_url, "estimated_items": est_total}]
-
-        existing_scopes = {
-            sc.scope_key: sc for sc in db.scalars(select(SiteScope).where(SiteScope.site_id == site_id)).all()
-        }
-        for idx, raw_sc in enumerate(scopes_data[:200]):
-            sc_url = str(raw_sc.get("entry_url") or entry_url).strip()
-            try:
-                norm_sc_url = url_utils.normalized_url(sc_url, strip_tracking=False)
-            except ValueError:
-                continue
-            sc_key = str(raw_sc.get("scope_key") or f"scope-{idx + 1}").strip()[:150]
-            sc_label = str(raw_sc.get("label") or sc_key).strip()[:200]
-            sc_est = max(0, int(raw_sc.get("estimated_items") or 0))
-            if sc_key in existing_scopes:
-                sc = existing_scopes[sc_key]
-                sc.label = sc_label
-                sc.entry_url = norm_sc_url
-                if sc_est > 0:
-                    sc.estimated_items = sc_est
-                sc.updated_at = utcnow()
-            else:
-                db.add(
-                    SiteScope(
-                        id=str(uuid4()),
-                        site_id=site_id,
-                        scope_key=sc_key,
-                        label=sc_label,
-                        entry_url=norm_sc_url,
-                        estimated_items=sc_est,
-                        status="pending",
-                    )
-                )
-
-        if site.collection_status in {"discovered", "blocked", "suspect_incomplete"}:
+        if site and not site.active_adapter_id and site.collection_status == "discovered":
             site.collection_status = "mapped"
-        site.last_error = ""
-        site.exhaustion_reason = ""
-        site.updated_at = utcnow()
-        return {"site_id": site_id, "status": site.collection_status, "manifest": manifest}
+            site.updated_at = utcnow()
+    return {"site_id": site_id, "status": "mapped", "manifest": manifest}

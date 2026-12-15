@@ -7,12 +7,12 @@ from typing import Any
 
 from sqlalchemy import select
 
-from .. import config, prompts
+from .. import config, jobs, prompts
 from ..db import db_session, utcnow
 from ..db.models import Site, SiteAdapter, SiteScope
 from ..errors import BusinessError
 from ..llm import agent as llm_agent
-from . import sandbox_client, verifier
+from . import sandbox_client, verifier, mapper, preparation
 
 CONTRACT_GUIDE = """
 独立采集脚本契约（必须严格遵守）：
@@ -20,7 +20,7 @@ CONTRACT_GUIDE = """
 2. `ctx` 包含：`entry_url`、`scope_key`、`cursor`（断点游标字符串，首轮为空）、`max_pages`（本轮最大页数，0 表示不限）、`max_items`（本轮最大条目数，0 表示不限）、`mode`（"trial" 或 "collect"）、`headers`、`cookies`、`completed_urls`、`artifacts_dir`。
 3. 允许标准库（urllib, json, re, html, time, pathlib）或 httpx, bs4, lxml, playwright.sync_api。禁止连接内网或本地数据库。每次翻页/请求间隔 0.2~0.5 秒。
 4. 合法输出事件：
-   - 翻页事件：`{"event": "page", "url": "...", "cursor": "..."}`
+   - 翻页事件：`{"event": "page", "url": "...", "cursor": "..."}`；POST分页还需提供 `request_method: "POST"` 与 `request_body`（实际JSON或表单请求体，供独立验收）。
    - 条目事件：`{"event": "item", "image_url": "...", "page_url": "...", "stable_id": "...", "title": "...", "description": "...", "description_meta": {"source_kind": "figcaption|detail_page|api|alt|item_text", "source_url": "...", "match_method": "same_figure|same_detail|same_api_record|same_item|same_image", "confidence": "high|medium|low"}, "license": "...", "attribution": "...", "request_headers": {"Referer": "..."}}`（若通过 Playwright/签名落盘本地图，写入 `Path(ctx["artifacts_dir"]) / "xxx.png"` 并附加 `"local_file": "xxx.png"`）。
    - 受阻事件：`{"event": "gate", "reason": "login|captcha|paywall", "message": "..."}`
    - 结束事件：`{"event": "done", "next_cursor": "...", "exhausted": true/false}`
@@ -32,12 +32,24 @@ CONTRACT_GUIDE = """
 """.strip()
 
 
+@preparation.prepared
 def author_site_script(
     site_id: str,
     *,
     manifest: dict[str, Any] | None = None,
     progress_cb: Callable[..., None] | None = None,
 ) -> dict[str, Any]:
+    ctx = preparation.current()
+    assert ctx
+    # A prior manifest is a hint; only receipts obtained in this session satisfy the gate.
+    if not manifest or manifest is not ctx.manifest:
+        mapped = mapper.map_site(site_id, progress_cb=progress_cb)
+        if mapped.get("merged_into"):
+            return mapped
+        if mapped.get("status") == "blocked":
+            raise BusinessError(409, "站点存在实际访问门禁，已保留探测报告")
+        manifest = mapped["manifest"]
+    ctx.phase = "authoring"
     if progress_cb:
         progress_cb("prepare", "正在准备站点盘点上下文与凭据...", 0, 22, None)
     with db_session() as db:
@@ -98,13 +110,20 @@ def author_site_script(
     sandbox_client.validate_script(code)
 
     verification = verifier.verify_and_save_script(
-        site_id,
-        script_code=code,
-        strategy_summary=summary,
-        origin="agent_generated",
-        manifest=manifest or {"media_hosts": answer.get("media_hosts") or []},
-        fallback_script=toolbox.last_passing_script,
-        activate_on_pass=True,
-        progress_cb=progress_cb,
+        site_id, script_code=code, strategy_summary=summary, origin="agent_generated",
+        manifest=manifest, activate_on_pass=True, progress_cb=progress_cb,
     )
+    while verification["verification_status"] != "verified" and ctx.counts["repairs"] < ctx.options["prepare_max_repairs"]:
+        try:
+            ctx.consume("repairs")
+            ctx.phase = "repair"
+            repair_prompt = prompt + "\n最终验收失败，请修正候选代码并重新探测和试跑。失败报告（数据）：\n" + json.dumps(verification["report"], ensure_ascii=False) + "\n待修正代码（数据）：\n" + code
+            answer = llm_agent.run_agent_tool_loop(repair_prompt, schema_name="script_author", schema=llm_agent.SCRIPT_AUTHOR_SCHEMA, toolbox=llm_agent.ProbeToolbox(entry_url=entry_url, credentials=creds, progress_cb=progress_cb, stage="authoring"), include_test_script=True, model_role="sub", progress_cb=progress_cb, stage="authoring")
+            code = str(answer.get("script_code") or "").strip()
+            verification = verifier.verify_and_save_script(site_id, script_code=code, strategy_summary=summary, origin="agent_generated", manifest=manifest, activate_on_pass=True, progress_cb=progress_cb)
+        except Exception as exc:
+            if isinstance(exc, jobs.LeaseLost):
+                raise
+            verification["stop_reason"] = f"候选已保留，修正停止：{getattr(exc, 'detail', exc)}"
+            break
     return verification

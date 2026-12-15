@@ -14,6 +14,7 @@ import httpx
 from PIL import Image
 
 from .image_context import attach_image_descriptions
+from .evidence import extract
 
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -191,6 +192,7 @@ def probe_http(
     cookies: str = "",
     timeout: float = 30.0,
     max_bytes: int = 2_000_000,
+    extraction: dict[str, str] | None = None,
     verify_tls: bool = False,
     proxy_url: str | None = None,
 ) -> dict[str, Any]:
@@ -237,6 +239,7 @@ def probe_http(
         return result
 
     text = raw.decode("utf-8", errors="replace")
+    result["extracted"] = extract(text, final_url, extraction or {}, truncated=total >= max_bytes)
     if mime in JSON_TYPES or text.lstrip().startswith(("{", "[")):
         try:
             parsed = json.loads(text)
@@ -360,12 +363,22 @@ def probe_browser(
     wait_ms: int = 2000,
     scroll_steps: int = 1,
     click_selector: str = "",
+    actions: list[dict[str, Any]] | None = None,
+    extraction: dict[str, str] | None = None,
     extra_headers: dict[str, str] | None = None,
     cookies: str = "",
     timeout_ms: int = 35_000,
     proxy_url: str | None = None,
 ) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
+
+    deadline = time.monotonic() + timeout_ms / 1000
+
+    def remaining_ms(cap):
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            raise TimeoutError("Browser probe deadline exceeded")
+        return min(cap, remaining)
 
     xhr_events: list[dict[str, Any]] = []
     launch_kwargs: dict[str, Any] = {
@@ -391,6 +404,7 @@ def probe_browser(
                 context_kwargs["extra_http_headers"] = headers
             context = browser.new_context(**context_kwargs)
             page = context.new_page()
+            page.set_default_timeout(remaining_ms(timeout_ms))
 
             def on_response(response):
                 if len(xhr_events) >= MAX_XHR_ITEMS:
@@ -418,24 +432,42 @@ def probe_browser(
                 xhr_events.append(entry)
 
             page.on("response", on_response)
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-            page.wait_for_timeout(max(300, min(wait_ms, 10_000)))
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=remaining_ms(timeout_ms))
+            page.wait_for_timeout(remaining_ms(max(300, min(wait_ms, 10_000))))
             for _ in range(max(0, min(scroll_steps, 5))):
                 page.evaluate("window.scrollBy(0, window.innerHeight)")
-                page.wait_for_timeout(700)
+                page.wait_for_timeout(remaining_ms(700))
             if click_selector:
                 try:
-                    page.locator(click_selector).first.click(timeout=5000)
-                    page.wait_for_timeout(1200)
+                    page.locator(click_selector).first.click(timeout=remaining_ms(5000))
+                    page.wait_for_timeout(remaining_ms(1200))
                 except Exception as exc:
                     xhr_events.append({"click_error": f"{click_selector}: {exc}"})
 
+            action_results = []
+            for action in (actions or [])[:5]:
+                kind = action.get("type")
+                try:
+                    if kind == "click":
+                        page.locator(str(action.get("selector") or "")).first.click(timeout=remaining_ms(5000))
+                    elif kind == "scroll":
+                        page.evaluate("window.scrollBy(0, window.innerHeight)")
+                    elif kind != "wait":
+                        raise ValueError("未知浏览器操作")
+                    page.wait_for_timeout(remaining_ms(min(max(int(action.get("wait_ms") or 700), 1), 2000)))
+                    action_results.append({"type": kind, "ok": True})
+                except Exception as exc:
+                    action_results.append({"type": kind, "ok": False, "error": str(exc)[:200]})
+                    break
+            remaining_ms(timeout_ms)
             digest = page.evaluate(_BROWSER_DIGEST_JS)
             return {
                 "url": url,
                 "final_url": page.url,
                 "status": resp.status if resp else 0,
                 "xhr_requests": xhr_events,
+                "actions": action_results,
+                "extracted": extract(page.content(), page.url, extraction or {}, rendered=True),
                 **digest,
             }
         finally:

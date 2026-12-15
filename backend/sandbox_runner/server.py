@@ -34,6 +34,8 @@ class HttpProbeRequest(BaseModel):
     body: str | None = None
     cookies: str = ""
     verify_tls: bool = False
+    timeout: float = Field(default=30, gt=0, le=45)
+    extraction: dict[str, str] = Field(default_factory=dict)
 
 
 class BrowserProbeRequest(BaseModel):
@@ -41,6 +43,8 @@ class BrowserProbeRequest(BaseModel):
     wait_ms: int = 2000
     scroll_steps: int = 1
     click_selector: str = ""
+    actions: list[dict] = Field(default_factory=list, max_length=5)
+    extraction: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
     cookies: str = ""
     timeout_ms: int = 35_000
@@ -54,6 +58,7 @@ class RunScriptRequest(BaseModel):
     max_pages: int = 2
     max_items: int = 20
     max_events: int = 5000
+    hard_item_limit: int = 0
     mode: str = "trial"
     action: str = "collect"
     max_image_bytes: int = 20 * 1024 * 1024
@@ -70,6 +75,7 @@ class FetchMediaRequest(BaseModel):
     cookies: str = ""
     max_bytes: int = 20 * 1024 * 1024
     verify_tls: bool = True
+    timeout: float = Field(default=45, gt=0, le=60)
 
 
 @app.get("/health")
@@ -86,6 +92,8 @@ async def probe_http(payload: HttpProbeRequest, x_sandbox_token: str | None = He
                 probes.probe_http,
                 payload.url,
                 method=payload.method,
+                timeout=payload.timeout,
+                extraction=payload.extraction,
                 headers=payload.headers,
                 body=payload.body,
                 cookies=payload.cookies,
@@ -107,6 +115,8 @@ async def probe_browser(payload: BrowserProbeRequest, x_sandbox_token: str | Non
                 wait_ms=payload.wait_ms,
                 scroll_steps=payload.scroll_steps,
                 click_selector=payload.click_selector,
+                actions=payload.actions,
+                extraction=payload.extraction,
                 extra_headers=payload.headers,
                 cookies=payload.cookies,
                 timeout_ms=payload.timeout_ms,
@@ -129,6 +139,7 @@ async def _run_script_impl(payload: RunScriptRequest, x_sandbox_token: str | Non
                 max_pages=payload.max_pages,
                 max_items=payload.max_items,
                 max_events=payload.max_events,
+                hard_item_limit=payload.hard_item_limit,
                 mode=payload.mode,
                 action=payload.action,
                 max_image_bytes=payload.max_image_bytes,
@@ -166,6 +177,7 @@ async def fetch_media(payload: FetchMediaRequest, x_sandbox_token: str | None = 
                 headers=payload.headers,
                 cookies=payload.cookies,
                 max_bytes=payload.max_bytes,
+                timeout=payload.timeout,
                 verify_tls=payload.verify_tls,
                 proxy_url=_proxy_url(),
             )

@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { AlertCircle, ArrowLeft, CheckCircle2, Loader2, Play, RotateCcw, Save, Sparkles, Terminal } from "lucide-vue-next";
 import { api, fmtDate, formatJobProgress, JOB_STATUS_META, SCOPE_STATUS_META, SITE_JOB_KIND_META, SITE_STATUS_META, toast, type Data } from "../api";
+import PreparationReportPanel from "../components/PreparationReportPanel.vue";
 import AppDialog from "../components/ui/AppDialog.vue";
 import DataTableContainer from "../components/ui/DataTableContainer.vue";
 import FunnelBar from "../components/ui/FunnelBar.vue";
@@ -14,7 +15,7 @@ const router = useRouter();
 const siteId = computed(() => String(route.params.id || ""));
 
 const site = ref<Data | null>(null);
-const activeTab = ref<"scopes" | "script" | "runs">("scopes");
+const activeTab = ref<"scopes" | "script" | "reports" | "runs">("scopes");
 const loading = ref(true);
 const busy = ref(false);
 
@@ -44,7 +45,7 @@ const AUTHOR_STAGES = [
   { key: "verify_run1", label: "试采第 1 轮" },
   { key: "verify_samples", label: "样本下载质检" },
   { key: "verify_cursor", label: "Cursor 断点校验" },
-  { key: "saving", label: "保存并激活" },
+  { key: "saving", label: "保存候选与结果" },
 ];
 
 const MAP_STAGES = [
@@ -87,7 +88,7 @@ const jobStageDisplay = computed(() => {
     const idx = job.status === "queued" ? 0 : stage === "probe" ? 1 : stage === "mapping" ? 2 : stage === "saving" ? 3 : 1;
     return { steps: MAP_STAGES, currentIndex: idx };
   }
-  if (job.kind === "site_author" || (job.kind === "site_collect" && stage)) {
+  if (job.kind === "site_author" || job.kind === "site_verify" || (job.kind === "site_collect" && stage)) {
     let idx = 1;
     if (job.status === "queued") idx = 0;
     else if (stage === "prepare" || stage === "authoring") idx = 1;
@@ -131,7 +132,10 @@ async function load(background = false) {
       const donePrep = (res.prep_jobs || []).find((j: Data) => j.id === prev.id);
       if (donePrep) {
         if (donePrep.status === "completed") {
-          toast.success(prev.kind === "site_map" ? "AI 站点结构盘点完成" : "AI 脚本编写与四重验证完成");
+          const result = donePrep.result || {};
+          toast.success(prev.kind === "site_map" ? "候选盘点已保存" : result.activated ? "验收通过，已激活新版本" : result.verification_status === "verified" ? "复验通过，活动版本保持当前选择" : "候选已保留，请查看报告中的缺项");
+          const latest = (res.adapters || [])[0];
+          if (latest) syncEditor(latest);
         } else if (donePrep.status === "failed") {
           toast.error(`${SITE_JOB_KIND_META[prev.kind]?.label || "任务"}失败：${donePrep.error || "请查看详情"}`);
         }
@@ -163,7 +167,7 @@ async function trigger(kind: "map" | "author") {
   busy.value = true;
   try {
     await api(`/sites/${siteId.value}/${kind}`, { method: "POST" });
-    toast.success(kind === "map" ? "已排队站点结构盘点" : "已排队 AI 编写与四重验证");
+    toast.success(kind === "map" ? "已排队站点结构盘点" : "已排队 AI 编写与完整验收");
     await load(true);
   } catch (e) {
     toast.error((e as Error).message);
@@ -194,6 +198,15 @@ async function startCollect() {
   }
 }
 
+async function verifyVersion(activateOnPass = false) {
+  if (!selectedAdapterId.value) return;
+  try {
+    await api(`/sites/${siteId.value}/adapters/${selectedAdapterId.value}/verify`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ activate_on_pass: activateOnPass }) });
+    toast.success(activateOnPass ? "已排队验收，通过后激活此版本" : "已排队复验，此操作仅更新报告");
+    await load(true);
+  } catch (e) { toast.error((e as Error).message); }
+}
+
 async function dryRun(saveAndActivate: boolean) {
   if (!codeDraft.value.trim()) return;
   dryRunning.value = true;
@@ -207,9 +220,9 @@ async function dryRun(saveAndActivate: boolean) {
         save_if_passed: saveAndActivate,
       }),
     });
-    dryRunReport.value = res.report;
+    dryRunReport.value = res.report || null;
     if (saveAndActivate) {
-      toast.success(`脚本 v${res.version} 验证状态：${res.verification_status}`);
+      toast.success(`脚本 v${res.version} 已排队完整验收，通过后激活`);
       selectedAdapterId.value = res.adapter_id;
       await load(true);
     } else {
@@ -365,7 +378,7 @@ onUnmounted(() => {
           class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
           @click="trigger('author')"
         >
-          <Loader2 v-if="activeJob?.kind === 'site_author'" class="h-3.5 w-3.5 animate-spin" />
+          <Loader2 v-if="activeJob && ['site_author', 'site_verify'].includes(activeJob.kind)" class="h-3.5 w-3.5 animate-spin" />
           <Sparkles v-else class="h-3.5 w-3.5" />
           {{ activeJob?.kind === "site_author" ? "编写与验证中..." : "AI 编脚本并严验证" }}
         </button>
@@ -501,6 +514,7 @@ onUnmounted(() => {
         v-for="tab in [
           { key: 'scopes', label: `采集域 Scopes (${site.scopes?.length || 0})` },
           { key: 'script', label: `脚本实验室 (${site.adapters?.length || 0} 版本)` },
+          { key: 'reports', label: '探测与验收报告' },
           { key: 'runs', label: `运行日志 (${(site.runs?.length || 0) + (site.prep_jobs?.length || 0)})` },
         ]"
         :key="tab.key"
@@ -617,7 +631,7 @@ onUnmounted(() => {
             <button type="button" :disabled="dryRunning || Boolean(activeJob)" class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-sky-500" @click="dryRun(true)">
               <Loader2 v-if="dryRunning" class="h-3.5 w-3.5 animate-spin" />
               <CheckCircle2 v-else class="h-3.5 w-3.5" />
-              {{ dryRunning ? "验证中..." : "试跑验证并激活" }}
+              {{ dryRunning ? "验证中..." : "完整验收通过后激活" }}
             </button>
           </div>
         </div>
@@ -631,9 +645,14 @@ onUnmounted(() => {
       </div>
 
       <div class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-        <h3 class="text-sm font-semibold">四重严格验证报告</h3>
+        <h3 class="text-sm font-semibold">所选版本验收摘要</h3>
+        <p class="text-xs text-slate-500">当前活动版本：{{ site.adapters?.find((a: Data) => a.id === site?.active_adapter_id)?.version || '无' }} · 所选版本：{{ selectedAdapter?.version || '无' }}</p>
+        <div v-if="selectedAdapter" class="flex flex-wrap gap-2 text-xs">
+          <button type="button" :disabled="Boolean(activeJob)" class="rounded border px-2 py-1 disabled:opacity-50" @click="verifyVersion(false)">复验此版本</button>
+          <button type="button" :disabled="Boolean(activeJob)" class="rounded border px-2 py-1 disabled:opacity-50" @click="verifyVersion(true)">验收通过后激活此版本</button>
+        </div>
         <div
-          v-if="activeJob?.kind === 'site_author'"
+          v-if="activeJob && ['site_author', 'site_verify'].includes(activeJob.kind)"
           class="flex items-start gap-2 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200"
         >
           <Loader2 class="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
@@ -653,6 +672,8 @@ onUnmounted(() => {
               :tone="dryRunReport.verification_status === 'verified' ? 'emerald' : dryRunReport.verification_status === 'suspect' ? 'rose' : 'slate'"
             />
           </div>
+          <p v-if="dryRunReport.schema_version === 2" class="text-slate-500">{{ dryRunReport.full_verification ? '完整验收' : '指定入口试跑' }} · 已通过 {{ dryRunReport.verified_scopes || 0 }} / {{ dryRunReport.selected_scopes || 0 }} 个抽验栏目；发现 {{ dryRunReport.total_scopes || 0 }} 个栏目。下方为首个栏目样本，逐栏目结果见「探测与验收报告」。</p>
+          <p v-else class="text-amber-600">历史验收报告，可按需复验以获得当前规则下的结果。</p>
           <div class="grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-2.5 tabular-nums dark:bg-slate-950">
             <div>第1轮条目：<strong>{{ dryRunReport.run1_items ?? '—' }}</strong></div>
             <div>第1轮页数：<strong>{{ dryRunReport.run1_pages ?? '—' }}</strong></div>
@@ -697,6 +718,8 @@ onUnmounted(() => {
         </div>
       </div>
     </section>
+
+    <PreparationReportPanel v-if="activeTab === 'reports'" :site-id="siteId" :refresh-key="String(site.active_job?.updated_at || site.latest_prep_job?.updated_at || '')" />
 
     <!-- Tab 3: Runs -->
     <section v-if="activeTab === 'runs'" class="space-y-4">

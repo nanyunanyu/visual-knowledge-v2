@@ -11,7 +11,7 @@ from sqlalchemy import delete, func, select, update
 
 from .. import config
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob, Job, JobOutbox, Site, SiteScope
+from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob, Job, JobOutbox, Site, SiteScope, PreparationReport
 from ..errors import BusinessError
 from ..alerts.email import dispatch_email_events
 from ..alerts.service import evaluate_alerts
@@ -154,7 +154,7 @@ def _reconcile(job: dict[str, Any], message: str, *, expired: bool = False, erro
                     run.error = message
                     run.finished_at = now
                     db.flush()
-            if job.get("site_id") and kind in {"site_map", "site_author", "site_collect"}:
+            if job.get("site_id") and kind in {"site_map", "site_author", "site_verify", "site_collect"}:
                 site = db.get(Site, job["site_id"])
                 if kind == "site_collect":
                     for sc in db.scalars(select(SiteScope).where(SiteScope.site_id == job["site_id"], SiteScope.status == "collecting")).all():
@@ -210,6 +210,9 @@ def _reconcile(job: dict[str, Any], message: str, *, expired: bool = False, erro
                     .values(state="failed", error=message, updated_at=now)
                 )
             db.execute(delete(JobOutbox).where(JobOutbox.job_id == job_id))
+
+        if not resumable:
+            db.execute(update(PreparationReport).where(PreparationReport.job_id == job_id, PreparationReport.status == "running").values(status="failed", updated_at=now))
 
         db.execute(
             update(Job)

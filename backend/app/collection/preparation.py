@@ -1,0 +1,353 @@
+"""Shared bounded preparation session and durable, compact probe receipts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from contextvars import ContextVar
+from functools import wraps
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from .. import config, jobs
+from ..db import db_session, utcnow
+from ..db.models import PreparationReport, Site
+from ..errors import BusinessError
+
+POLICY_VERSION = 2
+_current: ContextVar[Preparation | None] = ContextVar("preparation", default=None)
+
+
+def safe_url(value: str) -> str:
+    try:
+        p = urlsplit(value)
+        sensitive = re.compile(
+            r"token|key|auth|cookie|signature|credential|password|secret|session", re.I
+        )
+        query = urlencode(
+            [
+                (k, "[redacted]" if sensitive.search(k) else v)
+                for k, v in parse_qsl(p.query)
+            ]
+        )
+        host = p.netloc.rsplit("@", 1)[-1]
+        return urlunsplit((p.scheme, host, p.path, query, ""))[:2000]
+    except ValueError:
+        return "[invalid URL]"
+
+
+def compact(value: Any, key: str = "") -> Any:
+    if re.search(
+        r"^(headers|request_headers|cookies|body|html_digest|json_preview|artifact_b64|script_code|post_data|body_preview|embedded_scripts)$",
+        key,
+        re.I,
+    ):
+        return "[omitted]"
+    if isinstance(value, dict):
+        return {str(k): compact(v, str(k)) for k, v in list(value.items())[:60]}
+    if isinstance(value, list):
+        return [compact(v, key) for v in value[:200]]
+    if isinstance(value, str):
+        if value.startswith(("https://", "http://")):
+            return safe_url(value)
+        value = re.sub(r"https?://[^\s\"<>]+", lambda m: safe_url(m.group()), value)
+        return config.redact_secrets(value)[:1000]
+    return value
+
+
+class Preparation:
+    def __init__(self, site_id: str):
+        self.site_id = site_id
+        self.id = str(uuid4())
+        self.options = config.collector_options()
+        self.started = time.monotonic()
+        self.deadline = self.started + self.options["prepare_timeout_minutes"] * 60
+        self.receipts: list[dict[str, Any]] = []
+        self.raw: dict[str, dict[str, Any]] = {}
+        self.counts = {"probes": 0, "turns": 0, "trials": 0, "repairs": 0}
+        self.stage_probes: dict[str, int] = {}
+        self.manifest: dict[str, Any] = {}
+        self.verification: dict[str, Any] = {}
+        self.adapter_id: str | None = None
+        self.status = "running"
+        self.reason = ""
+        self.phase = "prepare"
+        attempt = jobs.repository.current_attempt.get()
+        self.job_id = attempt[0] if attempt else ""
+        with db_session() as db:
+            site = db.get(Site, site_id)
+            if not site or site.deleted_at is not None:
+                raise BusinessError(404, "站点不存在")
+            self.entry_url = site.entry_url
+            self.initial_active_adapter_id = site.active_adapter_id
+            db.add(
+                PreparationReport(
+                    id=self.id, site_id=site_id, job_id=self.job_id, data={}
+                )
+            )
+        self.persist()
+
+    def remaining(self, *, preparing: bool = False) -> float:
+        reserve = self.options["prepare_timeout_minutes"] * 60 * 0.4 if preparing else 0
+        return max(0.0, self.deadline - time.monotonic() - reserve)
+
+    def check(self, *, preparing: bool = False) -> None:
+        with db_session() as db:
+            jobs.verify_lease(db)
+        if self.remaining(preparing=preparing) < 1:
+            raise BusinessError(408, "准备任务已达到时间预算，已保留证据、候选和报告")
+
+    def consume(self, kind: str, *, stage: str = "") -> None:
+        self.check(
+            preparing=kind in {"probes", "turns", "trials"}
+            and self.phase in {"prepare", "mapping", "authoring"}
+        )
+        limit_key = {
+            "probes": "prepare_probe_limit",
+            "turns": "prepare_turn_limit",
+            "trials": "prepare_trial_limit",
+            "repairs": "prepare_max_repairs",
+        }[kind]
+        reserve = (
+            min(12, max(2, self.options["prepare_probe_limit"] // 3))
+            if kind == "probes" and self.phase in {"prepare", "mapping", "authoring"}
+            else 0
+        )
+        if self.counts[kind] >= self.options[limit_key] - reserve:
+            raise BusinessError(422, f"{kind} 预算已耗尽")
+        if kind == "probes" and stage in {"mapping", "authoring"}:
+            key = (
+                "prepare_mapping_probe_limit"
+                if stage == "mapping"
+                else "prepare_author_probe_limit"
+            )
+            if self.stage_probes.get(stage, 0) >= self.options[key]:
+                raise BusinessError(422, f"{stage} 探测预算已耗尽")
+            self.stage_probes[stage] = self.stage_probes.get(stage, 0) + 1
+        self.counts[kind] += 1
+        self.persist()
+
+    def receipt(self, kind: str, url: str, result: dict[str, Any], stage: str) -> str:
+        self.check()
+        rid = str(uuid4())
+        facts = result.get("extracted") or {}
+        structure = json.dumps(
+            {
+                "shape": result.get("json_shape"),
+                "type": result.get("content_type"),
+                "controls": [
+                    c.get("tag")
+                    for c in result.get("controls", [])
+                    if isinstance(c, dict)
+                ],
+                "source": facts.get("kind"),
+            },
+            sort_keys=True,
+        )
+        record = {
+            "id": rid,
+            "kind": kind,
+            "stage": stage,
+            "url": url,
+            "final_url": result.get("final_url", url),
+            "status": result.get("status", 0),
+            "structure": hashlib.sha256(structure.encode()).hexdigest()[:16],
+            "image_count": len(result.get("images", [])),
+            "link_count": len(result.get("links", [])),
+            "facts": facts,
+            "error": result.get("error", ""),
+        }
+        self.receipts.append(record)
+        self.raw[rid] = result
+        self.persist()
+        return rid
+
+    def validate_refs(
+        self, refs: list[str], *, successful: bool = True
+    ) -> list[dict[str, Any]]:
+        found = {r["id"]: r for r in self.receipts}
+        if not refs or any(r not in found for r in refs):
+            raise BusinessError(422, "缺少当前任务的真实探测证据编号")
+        records = [found[r] for r in refs]
+        if successful and not any(200 <= int(r["status"] or 0) < 400 for r in records):
+            raise BusinessError(422, "探测尚未取得成功响应")
+        return records
+
+    def persist(self) -> None:
+        data = {
+            "schema_version": 2,
+            "policy_version": POLICY_VERSION,
+            "entry_url": self.entry_url,
+            "config": self.options,
+            "elapsed_seconds": round(time.monotonic() - self.started, 1),
+            "budget": self.counts,
+            "stage_probes": self.stage_probes,
+            "stop_reason": self.reason,
+            "receipts": self.receipts,
+            "manifest": self.manifest,
+            "verification": self.verification,
+        }
+        data = compact(data)
+        # Bound report growth without discarding activation-critical verification fields.
+        while len(json.dumps(data, ensure_ascii=False).encode()) > 250_000:
+            largest = max(
+                (
+                    r
+                    for r in data.get("receipts", [])
+                    if r.get("facts") and not r["facts"].get("summary_omitted")
+                ),
+                key=lambda r: len(json.dumps(r.get("facts", {}))),
+                default=None,
+            )
+            if largest and largest.get("facts"):
+                largest["facts"] = {"summary_omitted": True}
+            elif data.get("manifest", {}).get("scopes"):
+                data["manifest"]["scopes"] = data["manifest"]["scopes"][
+                    : len(data["manifest"]["scopes"]) // 2
+                ]
+            else:
+                # Retain verdicts and issues when sample details dominate the report.
+                verification = data.get("verification") or {}
+                verification.pop("sample_checks", None)
+                verification.pop("description_stats", None)
+                for row in verification.get("scope_results", []):
+                    row.pop("sample_checks", None)
+                    row.pop("description_stats", None)
+                break
+        with db_session() as db:
+            row = db.get(PreparationReport, self.id)
+            if row:
+                row.data = data
+                row.adapter_id = self.adapter_id
+                row.status = self.status
+                row.updated_at = utcnow()
+
+
+def current() -> Preparation | None:
+    return _current.get()
+
+
+def bounded_timeout(seconds: float, *, preparing: bool | None = None) -> float:
+    ctx = current()
+    if ctx:
+        if preparing is None:
+            preparing = ctx.phase in {"prepare", "mapping", "authoring"}
+        ctx.check(preparing=preparing)
+        return max(0.1, min(seconds, ctx.remaining(preparing=preparing) - 0.1))
+    return seconds
+
+
+def prepared(fn):
+    @wraps(fn)
+    def wrapper(site_id: str, *args, **kwargs):
+        if current():
+            if current().site_id != site_id:
+                raise BusinessError(409, "准备任务不能跨站点复用证据")
+            return fn(site_id, *args, **kwargs)
+        ctx = Preparation(site_id)
+        token = _current.set(ctx)
+        try:
+            result = fn(site_id, *args, **kwargs)
+            ctx.status = (
+                "passed"
+                if result.get("verification_status") == "verified"
+                else (
+                    "candidate"
+                    if result.get("adapter_id") or result.get("scope_results")
+                    else ("blocked" if result.get("status") == "blocked" else "mapped")
+                )
+            )
+            ctx.reason = result.get("stop_reason", "")
+            if ctx.remaining() < 1:
+                ctx.status = "timeout"
+                ctx.reason = "达到任务时间预算，候选与证据已保留"
+            result["preparation_report_id"] = ctx.id
+            return result
+        except BaseException as exc:
+            job = jobs.get(ctx.job_id) if ctx.job_id else None
+            ctx.reason = str(getattr(exc, "detail", exc))[:1000]
+            if job and job["status"] == "cancelled":
+                ctx.status, ctx.reason = "cancelled", "任务已取消，候选与探测证据已保留"
+            elif isinstance(exc, jobs.LeaseLost):
+                ctx.status, ctx.reason = "interrupted", "任务租约已失效，禁止激活"
+            elif ctx.status != "blocked":
+                ctx.status = (
+                    "timeout" if getattr(exc, "status_code", 0) == 408 else "failed"
+                )
+            raise
+        finally:
+            try:
+                ctx.persist()
+            finally:
+                _current.reset(token)
+
+    return wrapper
+
+
+def list_reports(site_id: str) -> dict[str, Any]:
+    with db_session() as db:
+        rows = db.scalars(
+            select(PreparationReport)
+            .where(PreparationReport.site_id == site_id)
+            .order_by(PreparationReport.created_at.desc())
+            .limit(20)
+        ).all()
+        return {
+            "items": [
+                {
+                    "id": r.id,
+                    "job_id": r.job_id,
+                    "adapter_id": r.adapter_id,
+                    "status": r.status,
+                    "created_at": r.created_at.isoformat(),
+                    "updated_at": r.updated_at.isoformat(),
+                    "elapsed_seconds": r.data.get("elapsed_seconds", 0),
+                    "stop_reason": r.data.get("stop_reason", ""),
+                }
+                for r in rows
+            ]
+        }
+
+
+def get_report(site_id: str, report_id: str) -> dict[str, Any]:
+    from sqlalchemy import func
+    from ..db.models import ModelCallLog
+
+    with db_session() as db:
+        r = db.get(PreparationReport, report_id)
+        if not r or r.site_id != site_id:
+            raise BusinessError(404, "准备报告不存在")
+        usage = (
+            db.execute(
+                select(
+                    func.sum(ModelCallLog.input_tokens),
+                    func.sum(ModelCallLog.output_tokens),
+                    func.sum(ModelCallLog.cost),
+                    func.count().filter(ModelCallLog.usage_known.is_(False)),
+                ).where(
+                    ModelCallLog.job_id == r.job_id,
+                    ModelCallLog.site_id == site_id,
+                    ModelCallLog.started_at >= r.created_at,
+                )
+            ).one()
+            if r.job_id
+            else (None, None, None, None)
+        )
+        return {
+            "id": r.id,
+            "status": r.status,
+            "adapter_id": r.adapter_id,
+            "job_id": r.job_id,
+            **r.data,
+            "usage": {
+                "input_tokens": usage[0],
+                "output_tokens": usage[1],
+                "cost": str(usage[2]) if usage[2] is not None else None,
+                "unknown_calls": usage[3],
+            },
+        }

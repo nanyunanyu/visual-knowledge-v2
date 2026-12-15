@@ -138,7 +138,12 @@ onMounted(() => void load());
     <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
       <div class="mb-3 flex items-center justify-between">
         <h2 class="text-sm font-semibold">最近模型费用记录</h2>
-        <span class="text-xs text-slate-400">最近 20 次模型请求</span>
+        <div class="flex items-center gap-3">
+          <span class="text-xs text-slate-400">最近 3 次模型请求</span>
+          <button type="button" class="text-xs font-medium text-sky-600 hover:text-sky-700 dark:text-sky-400 dark:hover:text-sky-300" @click="router.push('/model-calls')">
+            查看全部调用记录 →
+          </button>
+        </div>
       </div>
       <div v-if="!dash.recent_model_usage?.length" class="py-5 text-center text-sm text-slate-400">暂无模型请求记录</div>
       <div v-else class="overflow-x-auto">
@@ -149,7 +154,7 @@ onMounted(() => void load());
             </tr>
           </thead>
           <tbody>
-            <tr v-for="entry in dash.recent_model_usage" :key="entry.id" class="border-b border-slate-50 last:border-0 dark:border-slate-800/70">
+            <tr v-for="entry in dash.recent_model_usage.slice(0, 3)" :key="entry.id" class="border-b border-slate-50 last:border-0 dark:border-slate-800/70">
               <td class="py-2.5 pr-3 whitespace-nowrap text-slate-500">{{ fmtDate(entry.created_at) }}</td>
               <td class="py-2.5 pr-3"><div class="font-medium">{{ entry.model }}</div><div class="mt-0.5 text-slate-400">{{ stageLabel(entry.stage) }}</div></td>
               <td class="py-2.5 pr-3">{{ entry.site_name }}</td>

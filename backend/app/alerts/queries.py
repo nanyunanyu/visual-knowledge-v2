@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from ..db.models import Asset, CollectionRun, ModelUsage, Site
 from .contracts import SiteProductionSnapshot
 
+TOKEN_ALERT_USAGE_STAGES = ("recognition", "generation", "audit_fix")
+
 
 def production_snapshots(db: Session, *, now: datetime) -> list[SiteProductionSnapshot]:
     latest_assets = (
@@ -29,7 +31,8 @@ def production_snapshots(db: Session, *, now: datetime) -> list[SiteProductionSn
             ModelUsage.site_id,
             func.coalesce(
                 func.sum(ModelUsage.input_tokens + ModelUsage.output_tokens).filter(
-                    ModelUsage.created_at >= func.coalesce(latest_assets.c.latest_asset_at, Site.created_at)
+                    (ModelUsage.created_at >= func.coalesce(latest_assets.c.latest_asset_at, Site.created_at))
+                    & (ModelUsage.stage.in_(TOKEN_ALERT_USAGE_STAGES))
                 ),
                 0,
             ).label("tokens_since_ingest"),

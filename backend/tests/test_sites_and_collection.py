@@ -15,7 +15,7 @@ from app import jobs
 from app.collection.runner import enqueue_due_scheduled_site, queue_site_collection
 from app.collection.verifier import verify_and_save_script
 from app.db import db_session, utcnow
-from app.db.models import Asset, CollectionRun, Site, SiteScope
+from app.db.models import Asset, CollectionRun, Site, SiteScope, SiteAdapter
 from app.jobs.service import COLLECT_CIRCUIT_BREAKER_THRESHOLD, COLLECT_FAILURE_BACKOFF_MINUTES
 from app.sites import url_utils
 from app.sites.service import ScopeCreateInput, SiteCreateInput, add_scope, create_site
@@ -259,13 +259,11 @@ def test_mid_run_failure_persists_slice_checkpoint_and_circuit_breaks_after_back
         )
     )
     site_id = site["id"]
-    save_adapter_version(
-        site_id,
-        script_code=FAIL_ON_PAGE_3_SCRIPT,
-        strategy_summary="fails on page 3",
-        verification_status="verified",
-        activate=True,
-    )
+    # Model an already-active legacy collector; new unverified activation is blocked.
+    legacy = save_adapter_version(site_id, script_code=FAIL_ON_PAGE_3_SCRIPT, strategy_summary="fails on page 3")
+    with db_session() as db:
+        db.get(Site, site_id).active_adapter_id = legacy["id"]
+        db.get(SiteAdapter, legacy["id"]).verification_policy_version = 1
     with db_session() as db:
         s = db.get(Site, site_id)
         assert s is not None

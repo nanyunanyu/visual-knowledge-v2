@@ -47,7 +47,7 @@ async function copy(value: string) {
           <DialogTitle class="text-lg font-semibold">模型调用详情 #{{ callId }}</DialogTitle>
           <button aria-label="关闭详情" class="rounded p-2 hover:bg-slate-100 dark:hover:bg-slate-800" @click="emit('close')"><X class="h-5 w-5" /></button>
         </div>
-        <DialogDescription class="mb-4 text-xs text-slate-500">正文默认折叠；记录永久保留，图片仅保存元数据。时间均为北京时间。</DialogDescription>
+        <DialogDescription class="mb-4 text-xs text-slate-500">调用摘要永久保留；已有记录的正文可展开查看。时间均为北京时间。</DialogDescription>
         <p v-if="loading" role="status" class="py-10 text-center text-slate-500">正在加载详情…</p>
         <div v-else-if="error" role="alert" class="space-y-3 py-10 text-center text-rose-600"><p>{{ error }}</p><button class="underline" @click="callId !== null && load(callId)">重试</button></div>
         <div v-else-if="detail" :key="detail.id" class="space-y-5 text-sm">
@@ -68,24 +68,24 @@ async function copy(value: string) {
               <dt class="text-slate-500">逻辑调用</dt><dd class="font-mono text-xs">{{ detail.logical_call_id }}</dd>
             </dl>
             <p v-if="detail.status === 'started'" class="mt-3 text-xs text-amber-600">尚未收到结束记录；请求可能仍在进行，也可能因进程退出而中断。</p>
-            <p v-if="!Object.keys(detail.request_payload).length" class="mt-3 text-xs text-slate-500">该记录只有历史记账信息，请求和响应正文未保存。</p>
+            <p v-if="!detail.has_request_body && !detail.has_response_body" class="mt-3 text-xs text-slate-500">该记录仅保存调用摘要，未保存提示词、请求参数和响应正文。</p>
           </section>
           <section v-if="detail.error_detail || detail.error_type" class="rounded-lg border border-rose-200 p-4 dark:border-rose-900">
-            <h2 class="mb-2 font-semibold text-rose-600">错误信息 {{ detail.error_type }}</h2>
+            <h2 class="mb-2 font-semibold text-rose-600">错误摘要 {{ detail.error_type }}</h2>
             <pre class="max-h-80 overflow-auto whitespace-pre-wrap break-all text-xs">{{ detail.error_detail }}</pre>
             <button class="mt-2 text-xs text-sky-600" @click="copy(detail.error_detail)">复制错误</button>
           </section>
-          <details class="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+          <details v-if="detail.has_request_body" class="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
             <summary class="cursor-pointer font-semibold">完整提示词与消息</summary>
             <button class="my-3 text-xs text-sky-600" @click="copy(prompt)">复制正文</button>
             <pre class="max-h-[60vh] overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-3 text-xs dark:bg-slate-950">{{ prompt }}</pre>
           </details>
-          <details class="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+          <details v-if="detail.has_request_body" class="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
             <summary class="cursor-pointer font-semibold">完整请求参数</summary>
             <button class="my-3 text-xs text-sky-600" @click="copy(jsonText(detail.request_payload))">复制请求 JSON</button>
             <pre class="max-h-[60vh] overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-3 text-xs dark:bg-slate-950">{{ jsonText(detail.request_payload) }}</pre>
           </details>
-          <details class="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
+          <details v-if="detail.has_response_body" class="rounded-lg border border-slate-200 p-4 dark:border-slate-700">
             <summary class="cursor-pointer font-semibold">模型响应</summary>
             <button class="my-3 text-xs text-sky-600" @click="copy(jsonText(detail.response_payload))">复制响应 JSON</button>
             <pre class="max-h-[60vh] overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-3 text-xs dark:bg-slate-950">{{ jsonText(detail.response_payload) }}</pre>

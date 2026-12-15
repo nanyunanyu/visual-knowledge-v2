@@ -29,6 +29,8 @@ export interface ModelCall {
   currency: string;
 }
 export interface ModelCallDetail extends ModelCall {
+  has_request_body: boolean;
+  has_response_body: boolean;
   request_payload: Record<string, unknown>;
   response_payload: Record<string, unknown>;
   raw_response: string;

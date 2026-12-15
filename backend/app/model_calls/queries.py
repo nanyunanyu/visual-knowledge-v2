@@ -65,7 +65,9 @@ def get_call(call_id: int) -> dict[str, Any]:
         if row is None:
             raise BusinessError(404, "模型调用记录不存在")
         attempts = db.execute(_summary().where(Call.logical_call_id == row["logical_call_id"]).order_by(Call.attempt_no, Call.id)).mappings().all()
-        return {**_serialize(row), "attempt_count": len(attempts), "attempts": [_serialize(item) for item in attempts]}
+        return {**_serialize(row), "has_request_body": bool(row["request_payload"]),
+                "has_response_body": bool(row["response_payload"] or row["raw_response"]),
+                "attempt_count": len(attempts), "attempts": [_serialize(item) for item in attempts]}
 
 
 def filter_options() -> dict[str, Any]:

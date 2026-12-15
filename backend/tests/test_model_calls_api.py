@@ -32,7 +32,7 @@ def test_model_call_listing_filters_and_detail_chain(isolated_env):
         first.attempt_no = 1
 
     client = TestClient(app)
-    response = client.get("/api/v1/model-calls", params={"q": "second prompt", "status": "succeeded", "limit": 1})
+    response = client.get("/api/v1/model-calls", params={"q": "vision-b", "status": "succeeded", "limit": 1})
     assert response.status_code == 200
     payload = response.json()
     assert payload["total"] == 1 and len(payload["items"]) == 1
@@ -55,8 +55,11 @@ def test_model_call_listing_filters_and_detail_chain(isolated_env):
     detail = client.get(f"/api/v1/model-calls/{second_id}")
     assert detail.status_code == 200
     body = detail.json()
-    assert body["request_payload"]["input"] == "second prompt"
-    assert body["response_payload"]["output_text"] == "answer"
+    assert body["request_payload"] == {}
+    assert body["response_payload"] == {}
+    assert body["has_request_body"] is False
+    assert body["has_response_body"] is False
+    assert client.get("/api/v1/model-calls", params={"q": "second prompt"}).json()["total"] == 0
     assert [row["attempt_no"] for row in body["attempts"]] == [1, 2]
     assert body["attempts"][1]["parent_call_id"] == first_id
 
@@ -71,8 +74,53 @@ def test_model_call_detail_redacts_image_bytes_and_credentials(isolated_env):
         finish_model_call(call_id, status="succeeded", response_payload={"text": "ok"}, raw_response='{"text":"ok"}')
     client = TestClient(app)
     payload = client.get(f"/api/v1/model-calls/{call_id}").json()
-    assert payload["request_payload"]["api_key"] == "[REDACTED]"
-    image_url = payload["request_payload"]["input"][0]["image_url"]
-    assert "base64" not in str(image_url)
+    assert payload["request_payload"] == {}
+    assert payload["response_payload"] == {}
+    assert payload["raw_response"] == ""
     assert payload["image_metadata"][0]["size_bytes"] == 5
     assert payload["image_metadata"][0]["sha256"]
+
+
+def test_summary_storage_omits_large_bodies_and_bounds_redacted_errors(isolated_env):
+    from sqlalchemy import select
+    from app.db.models import ModelUsage
+
+    prompt = "private-prompt-" + "x" * 100_000
+    response = "private-response-" + "y" * 100_000
+    call_id = begin_model_call(provider="https://models.example/v1", model="vision",
+                               endpoint="https://models.example/v1/responses", action="test",
+                               request_payload={"model": "vision", "input": prompt, "api_key": "sk-secret"},
+                               secrets=("sk-secret",))
+    finish_model_call(call_id, status="failed", response_payload={"output_text": response}, raw_response=response,
+                      usage={"input_tokens": 100, "output_tokens": 20}, http_status=429, duration_ms=12,
+                      error_type="HTTPError", error_detail="sk-secret rate limited " + "z" * 5000,
+                      secrets=("sk-secret",))
+    with db_session() as db:
+        row = db.get(ModelCallLog, call_id)
+        bill = db.scalar(select(ModelUsage).where(ModelUsage.model_call_id == call_id))
+        assert row.request_payload == {} and row.response_payload == {} and row.raw_response == ""
+        assert len(row.error_detail) == 1000 and "sk-secret" not in row.error_detail
+        assert "private-prompt" not in row.search_text and "private-response" not in row.search_text
+        assert "rate limited" in row.search_text and "sk-secret" not in row.search_text
+        assert len(row.search_text) < 2000
+        assert row.input_tokens == bill.input_tokens == 100
+        assert row.output_tokens == bill.output_tokens == 20
+        assert row.duration_ms == 12 and row.http_status == 429
+
+
+def test_existing_bodies_remain_readable_and_searchable(isolated_env):
+    old_id = _make_call(model="legacy", stage="audit", status="succeeded", prompt="")
+    with db_session() as db:
+        row = db.get(ModelCallLog, old_id)
+        row.request_payload = {"input": "historical prompt"}
+        row.response_payload = {"output_text": "historical response"}
+        row.raw_response = "historical event stream"
+        row.search_text = "historical prompt historical response"
+
+    _make_call(model="new-model", stage="audit", status="succeeded", prompt="new prompt")
+    client = TestClient(app)
+    payload = client.get(f"/api/v1/model-calls/{old_id}").json()
+    assert payload["has_request_body"] is True and payload["has_response_body"] is True
+    assert payload["request_payload"]["input"] == "historical prompt"
+    assert payload["raw_response"] == "historical event stream"
+    assert client.get("/api/v1/model-calls", params={"q": "historical prompt"}).json()["total"] == 1

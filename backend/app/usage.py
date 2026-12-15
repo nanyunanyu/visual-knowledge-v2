@@ -88,7 +88,8 @@ def begin_model_call(*, provider: str, model: str, endpoint: str, action: str, r
         chain = {"id": str(uuid4()), "attempt": 0, "parent_id": None}
     chain["attempt"] += 1
     images: list[dict[str, Any]] = []
-    safe_request = _safe_payload(request_payload, images, secrets)
+    # Retain small image descriptors, but never persist new request bodies.
+    _safe_payload(request_payload, images, secrets)
     profile = billing_settings()
     rate = next((r for r in profile["rates"] if r["provider"] == provider and r["model"] == model), None)
     input_price = Decimal(str(rate["input_price_per_million"])) if rate else None
@@ -102,7 +103,10 @@ def begin_model_call(*, provider: str, model: str, endpoint: str, action: str, r
     provider_parts = urlsplit(provider)
     provider_netloc = provider_parts.netloc.rsplit("@", 1)[-1]
     safe_provider = urlunsplit((provider_parts.scheme, provider_netloc, provider_parts.path, "", ""))
-    search_text = " ".join([safe_provider, model, action, context.get("stage", "unattributed"), json.dumps(safe_request, ensure_ascii=False, default=str)])
+    search_text = str(_safe_payload(" ".join([
+        safe_provider, model, action, context.get("stage", "unattributed"),
+        context.get("site_id", ""), context.get("asset_id", ""), context.get("job_id", ""), chain["id"],
+    ]), [], secrets))
     with db_session() as db:
         asset = db.get(Asset, context["asset_id"]) if context.get("asset_id") else None
         for image in images:
@@ -113,7 +117,7 @@ def begin_model_call(*, provider: str, model: str, endpoint: str, action: str, r
             provider=str(_safe_payload(safe_provider, [], secrets)), model=model, endpoint=str(_safe_payload(safe_endpoint, [], secrets)), action=action,
             stage=context.get("stage", "unattributed"), site_id=context.get("site_id", ""),
             asset_id=context.get("asset_id", ""), job_id=context.get("job_id", ""),
-            request_payload=safe_request, image_metadata=images, search_text=search_text,
+            image_metadata=images, search_text=search_text,
             input_price_per_million=input_price, cache_read_price_per_million=cache_price,
             output_price_per_million=output_price, currency=currency,
         )
@@ -143,12 +147,10 @@ def finish_model_call(call_id: int, *, status: str, raw_response: str = "", resp
         row.finished_at = utcnow()
         row.duration_ms = duration_ms
         row.http_status = http_status
-        row.raw_response = safe_response_text(raw_response, secrets) if raw_response else ""
-        row.response_payload = _safe_payload(response_payload, [], secrets) if isinstance(response_payload, dict) else {}
         row.error_type = error_type
-        row.error_detail = safe_response_text(error_detail, secrets)
-        if response_payload is not None:
-            row.search_text = (row.search_text + " " + json.dumps(row.response_payload, ensure_ascii=False, default=str))
+        # Keep a bounded, redacted error summary; provider bodies and SSE text
+        # are deliberately omitted. Leave any previously stored bodies intact.
+        row.error_detail = safe_response_text(error_detail, secrets)[:1000]
         if normalized:
             row.input_tokens = normalized.input_tokens
             row.output_tokens = normalized.output_tokens
@@ -168,8 +170,10 @@ def finish_model_call(call_id: int, *, status: str, raw_response: str = "", resp
                 bill.cache_read_tokens = normalized.cache_read_tokens
                 bill.usage_known = True
                 bill.cost = row.cost
-        if row.raw_response or row.error_detail:
-            row.search_text = (row.search_text + " " + row.raw_response + " " + row.error_detail)
+        row.search_text = str(_safe_payload(" ".join([
+            row.provider, row.model, row.action, row.stage, row.site_id, row.asset_id,
+            row.job_id, row.logical_call_id, status, error_type, row.error_detail,
+        ]), [], secrets))
 
 
 @contextmanager

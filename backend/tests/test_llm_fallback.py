@@ -105,7 +105,8 @@ def test_audit_model_test_falls_back_on_not_implemented_and_caches_endpoint(
     assert calls[1].image_metadata
     assert "base64," not in json.dumps(calls[1].request_payload)
     assert calls[1].image_metadata[0]["mime_type"] == "image/jpeg"
-    assert calls[1].raw_response.startswith("data:")
+    assert calls[1].raw_response == ""
+    assert calls[1].request_payload == {} and calls[1].response_payload == {}
 
 
 def test_audit_write_failure_stops_request_before_provider_call(
@@ -181,7 +182,7 @@ def test_connection_and_stream_parse_failures_are_saved(isolated_env: Path, monk
     assert [row.status for row in rows] == ["failed", "failed"]
     assert rows[0].error_type == "ConnectionResetError"
     assert "模型连接中断" in rows[0].error_detail
-    assert "response.created" in rows[1].raw_response
+    assert rows[1].raw_response == "" and rows[1].response_payload == {}
     assert "可用文本内容" in rows[1].error_detail
 
 
@@ -214,7 +215,8 @@ def test_http_error_body_is_saved_and_lease_loss_is_recorded_before_no_request(
     with db_session() as db:
         rows = db.scalars(select(ModelCallLog).order_by(ModelCallLog.id)).all()
     assert rows[0].status == "failed" and rows[0].http_status == 429
-    assert "rate limit" in rows[0].response_payload["error"]["message"]
+    assert rows[0].response_payload == {} and rows[0].raw_response == ""
+    assert "rate limit" in rows[0].error_detail
     assert rows[1].status == "interrupted" and rows[1].error_type == "LeaseLost"
 
 

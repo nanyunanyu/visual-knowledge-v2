@@ -317,6 +317,7 @@ PREPARATION_LIMITS = {
     "prepare_mapping_probe_limit": (32, 80),
     "prepare_author_probe_limit": (24, 60),
     "prepare_turn_limit": (48, 120),
+    "prepare_turns_per_loop": (22, 120),
     "prepare_trial_limit": (4, 12),
     "verify_scope_target": (6, 12),
     "verify_scope_limit": (12, 24),
@@ -336,6 +337,7 @@ class CollectorSettingsInput(BaseModel):
     prepare_mapping_probe_limit: int = Field(default=32, ge=2, le=80)
     prepare_author_probe_limit: int = Field(default=24, ge=2, le=60)
     prepare_turn_limit: int = Field(default=48, ge=4, le=120)
+    prepare_turns_per_loop: int = Field(default=22, ge=4, le=120)
     prepare_trial_limit: int = Field(default=4, ge=1, le=12)
     prepare_max_repairs: int = Field(default=1, ge=0, le=3)
     verify_scope_target: int = Field(default=6, ge=1, le=12)

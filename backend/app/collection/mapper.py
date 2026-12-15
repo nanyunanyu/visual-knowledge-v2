@@ -100,7 +100,7 @@ def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) ->
         }
 
     if progress_cb:
-        progress_cb("probe", "正在探测站点入口与规范 URL...", 0, 22, None)
+        progress_cb("probe", "正在探测站点入口与规范 URL...", 0, ctx.options["prepare_turns_per_loop"], None)
     creds = config.site_credentials(site_id)
     ctx.consume("probes", stage="mapping")
     info = sandbox_client.probe_http(entry_url, headers=creds.get("headers") or {}, cookies=creds.get("cookies") or "")
@@ -128,6 +128,7 @@ def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) ->
         toolbox=toolbox,
         include_test_script=False,
         model_role="sub",
+        max_turns=ctx.options["prepare_turns_per_loop"],
         progress_cb=progress_cb,
         stage="mapping",
     )

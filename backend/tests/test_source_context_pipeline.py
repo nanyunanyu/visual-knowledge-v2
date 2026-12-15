@@ -104,6 +104,8 @@ def test_ingestion_and_legacy_context_serialization(collected_asset: str) -> Non
 def test_legacy_no_issue_reports_hidden_in_detail_and_list(collected_asset: str) -> None:
     for issue, expected in [
         ("未见影响核心电路辨认的明显错误。", ""),
+        ("无明显标注或连线错误。", ""),
+        ("未见明显绘图错误；R1未标注具体阻值，因此不能据图计算数值时间常数。", ""),
         ("未发现明显错误。", ""),
         ("R2 阻值标注错误，应为 100 Ω。", "R2 阻值标注错误，应为 100 Ω。"),
         ("未见明显错误，但 R2 的单位标错。", "未见明显错误，但 R2 的单位标错。"),

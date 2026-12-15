@@ -238,56 +238,34 @@ def test_site_author_exposes_live_progress_failure_and_cancellation(
         llm_calls["count"] += 1
         snap = client.get(f"/api/v1/sites/{site_id}").json()["active_job"]
         observed_snapshots.append(snap)
-        if llm_calls["count"] == 1:
-            return {
-                "output": [
-                    {
-                        "type": "function_call",
-                        "call_id": "call_test_1",
-                        "name": "test_collector_script",
-                        "arguments": json.dumps(
-                            {
-                                "script_code": GOOD_PAGINATED_SCRIPT,
-                                "entry_url": f"{mock_gallery_server}/api/items?page=1",
-                            }
-                        ),
-                    }
-                ]
-            }
-        return {
-            "output": [
-                {
-                    "type": "message",
-                    "content": [
-                        {
-                            "type": "output_text",
-                            "text": json.dumps(
-                                {
-                                    "status": "ready",
-                                    "strategy_summary": "JSON API 分页采集",
-                                    "script_code": GOOD_PAGINATED_SCRIPT,
-                                    "media_hosts": ["127.0.0.1"],
-                                    "notes": "ok",
-                                }
-                            ),
-                        }
-                    ],
-                }
-            ]
-        }
+        is_mapping = body["text"]["format"]["name"] == "site_manifest"
+        receipts = [json.loads(i["output"]) for i in body["input"] if i.get("type") == "function_call_output"]
+        evidence = [r["evidence_id"] for r in receipts if r.get("evidence_id")]
+        if not evidence:
+            calls = [{"type": "function_call", "call_id": "probe", "name": "probe_http", "arguments": json.dumps({"url": f"{mock_gallery_server}/api/items?page=1"})}]
+            if not is_mapping:
+                calls.append({"type": "function_call", "call_id": "trial", "name": "test_collector_script", "arguments": json.dumps({"script_code": GOOD_PAGINATED_SCRIPT, "entry_url": f"{mock_gallery_server}/api/items?page=1"})})
+            return {"output": calls}
+        answer = {"status": "ready", "evidence_ids": evidence, "strategy_summary": "JSON API 分页采集", "media_hosts": ["127.0.0.1"], "notes": "ok"}
+        if is_mapping:
+            answer.update(estimated_total=8, scopes=[{"scope_key": "default", "label": "图库", "entry_url": f"{mock_gallery_server}/api/items?page=1", "estimated_items": 8, "structure_key": "json-pages", "evidence_ids": evidence, "extraction": {"kind": "json", "items_path": "items", "image_path": "image_url", "next_path": "next_page"}}])
+        else:
+            answer["script_code"] = GOOD_PAGINATED_SCRIPT
+        return {"output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(answer)}]}]}
 
     monkeypatch.setattr(llm_client, "provider_request", fake_provider_request)
 
     jobs.execute(job_id, heartbeat=False)
 
-    assert len(observed_snapshots) == 2
-    assert observed_snapshots[0]["status"] == "running"
-    assert observed_snapshots[0]["progress"]["stage"] == "authoring"
-    assert observed_snapshots[0]["processed"] == 1
-    assert observed_snapshots[0]["total"] == 22
-    assert "第 1/22 轮" in observed_snapshots[0]["progress"]["detail"]
-    assert observed_snapshots[1]["processed"] == 2
-    assert "试跑 1 次" in observed_snapshots[1]["progress"]["detail"]
+    assert len(observed_snapshots) == 4
+    assert all(s["status"] == "running" for s in observed_snapshots)
+    assert observed_snapshots[0]["progress"]["stage"] == "mapping"
+    assert observed_snapshots[2]["progress"]["stage"] == "authoring"
+    assert observed_snapshots[2]["processed"] == 1
+    assert observed_snapshots[2]["total"] == 22
+    assert "第 1/22 轮" in observed_snapshots[2]["progress"]["detail"]
+    assert observed_snapshots[3]["processed"] == 2
+    assert "试跑 1 次" in observed_snapshots[3]["progress"]["detail"]
 
     r_done = client.get(f"/api/v1/sites/{site_id}")
     assert r_done.status_code == 200

@@ -285,6 +285,8 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
+    from ..collection.preparation import bounded_timeout
+    timeout = bounded_timeout(timeout)
     req = Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
     call_id = begin_model_call(provider=_usage_provider(url), model=str(body.get("model") or ""), endpoint=url, action=action, request_payload=body, secrets=(api_key,)) if body is not None else None
     started = time.monotonic()

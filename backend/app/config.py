@@ -240,6 +240,10 @@ def collector_options() -> dict[str, Any]:
         except ValueError:
             return default
 
+    try:
+        max_repairs = min(max(int(raw.get("prepare_max_repairs", "1")), 0), 3)
+    except ValueError:
+        max_repairs = 1
     policy = raw.get("policy", "open").strip().lower()
     mode = raw.get("resolution_mode", "any")
     if mode not in {"any", "custom", *constants.RESOLUTION_PRESETS}:
@@ -254,6 +258,8 @@ def collector_options() -> dict[str, Any]:
         "custom_long_edge": long_edge,
         "custom_short_edge": short_edge,
         "max_pages_per_run": num("max_pages_per_run", 120, 2000),
+        **{key: num(key, default, maximum) for key, (default, maximum) in PREPARATION_LIMITS.items()},
+        "prepare_max_repairs": max_repairs,
     }
 
 
@@ -305,6 +311,18 @@ class AuditSettingsInput(BaseModel):
     reasoning_effort: ReasoningEffort | Literal[""] | None = None
 
 
+PREPARATION_LIMITS = {
+    "prepare_timeout_minutes": (20, 90),
+    "prepare_probe_limit": (48, 120),
+    "prepare_mapping_probe_limit": (32, 80),
+    "prepare_author_probe_limit": (24, 60),
+    "prepare_turn_limit": (48, 120),
+    "prepare_trial_limit": (4, 12),
+    "verify_scope_target": (6, 12),
+    "verify_scope_limit": (12, 24),
+}
+
+
 class CollectorSettingsInput(BaseModel):
     policy: str = Field(default="open", pattern="^(open|strict)$")
     allow_private_hosts: bool = False
@@ -313,6 +331,15 @@ class CollectorSettingsInput(BaseModel):
     custom_long_edge: int = Field(default=1280, ge=1, le=constants.MAX_RESOLUTION_EDGE)
     custom_short_edge: int = Field(default=720, ge=1, le=constants.MAX_RESOLUTION_EDGE)
     max_pages_per_run: int = Field(default=120, ge=5, le=2000)
+    prepare_timeout_minutes: int = Field(default=20, ge=2, le=90)
+    prepare_probe_limit: int = Field(default=48, ge=4, le=120)
+    prepare_mapping_probe_limit: int = Field(default=32, ge=2, le=80)
+    prepare_author_probe_limit: int = Field(default=24, ge=2, le=60)
+    prepare_turn_limit: int = Field(default=48, ge=4, le=120)
+    prepare_trial_limit: int = Field(default=4, ge=1, le=12)
+    prepare_max_repairs: int = Field(default=1, ge=0, le=3)
+    verify_scope_target: int = Field(default=6, ge=1, le=12)
+    verify_scope_limit: int = Field(default=12, ge=1, le=24)
 
 
 def save_profile(kind: Literal["agent", "vision"], payload: AgentSettingsInput | VisionSettingsInput) -> dict[str, Any]:
@@ -407,6 +434,8 @@ def vision_analyze_token() -> str:
 def save_collector_options(payload: CollectorSettingsInput) -> dict[str, Any]:
     if payload.custom_short_edge > payload.custom_long_edge:
         raise BusinessError(422, "自定义分辨率短边不能大于长边")
+    if payload.verify_scope_target > payload.verify_scope_limit:
+        raise BusinessError(422, "验收栏目目标数不能超过栏目上限")
     pairs = {k: str(v) for k, v in payload.model_dump().items()}
     pairs["allow_private_hosts"] = "1" if payload.allow_private_hosts else "0"
     with db_session() as db:

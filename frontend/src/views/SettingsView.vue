@@ -7,7 +7,7 @@ const state = ref<Data | null>(null);
 const agentForm = ref({ base_url: "", api_key: "", clear_api_key: false, main_agent_model: "", sub_agent_model: "", reasoning_effort: "high" });
 const visionForm = ref({ base_url: "", api_key: "", clear_api_key: false, model: "", reasoning_effort: "high" });
 const auditForm = ref({ base_url: "", api_key: "", clear_api_key: false, model: "", reasoning_effort: "" });
-const collectorForm = ref({ policy: "open", allow_private_hosts: false, max_image_mib: 20, resolution_mode: "any", custom_long_edge: 1280, custom_short_edge: 720, max_pages_per_run: 120 });
+const collectorForm = ref({ policy: "open", allow_private_hosts: false, max_image_mib: 20, resolution_mode: "any", custom_long_edge: 1280, custom_short_edge: 720, max_pages_per_run: 120, prepare_timeout_minutes: 20, prepare_probe_limit: 48, prepare_mapping_probe_limit: 32, prepare_author_probe_limit: 24, prepare_turn_limit: 48, prepare_trial_limit: 4, prepare_max_repairs: 1, verify_scope_target: 6, verify_scope_limit: 12 });
 const promptDrafts = ref<Record<string, string>>({});
 const modelsList = ref<Record<string, string[]>>({ agent: [], vision: [], audit: [] });
 const reasoningEffortOptions = ["low", "medium", "high", "xhigh"];
@@ -255,6 +255,15 @@ onMounted(() => void load());
           </div>
         </div>
       </div>
+    </section>
+
+    <section class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex items-center justify-between"><h2 class="text-sm font-semibold">采集器探测与验收</h2><button type="button" class="rounded bg-slate-900 px-3 py-1 text-white dark:bg-sky-500" @click="saveCollector">保存全局参数</button></div>
+      <p class="text-slate-500">完整任务共享时限和预算；自动修正不会重置额度。新版本统一验收，已有活动版本继续运行。</p>
+      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <label v-for="field in ([['prepare_timeout_minutes', '任务时限（分钟）', 2, 90], ['prepare_max_repairs', '最多自动修正次数', 0, 3], ['verify_scope_target', '验收栏目目标数', 1, 12], ['verify_scope_limit', '验收栏目上限', 1, 24]] as const)" :key="field[0]" class="space-y-1"><span>{{ field[1] }}</span><input v-model.number="collectorForm[field[0]]" type="number" :min="field[2]" :max="field[3]" class="w-full rounded border border-slate-200 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950" /></label>
+      </div>
+      <details><summary class="cursor-pointer text-slate-500">高级预算</summary><div class="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3"><label v-for="field in ([['prepare_probe_limit', '探测总次数', 4, 120], ['prepare_mapping_probe_limit', '盘点探测上限', 2, 80], ['prepare_author_probe_limit', '编写探测上限', 2, 60], ['prepare_turn_limit', '模型交互总轮数', 4, 120], ['prepare_trial_limit', '编写试跑总次数', 1, 12]] as const)" :key="field[0]" class="space-y-1"><span>{{ field[1] }}</span><input v-model.number="collectorForm[field[0]]" type="number" :min="field[2]" :max="field[3]" class="w-full rounded border border-slate-200 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-950" /></label></div></details>
     </section>
 
     <!-- Prompts Editor -->

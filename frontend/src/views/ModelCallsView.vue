@@ -57,16 +57,16 @@ onMounted(refresh);
 <template>
   <div class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3"><div><h1 class="text-xl font-bold">模型调用记录</h1><p class="mt-2 text-xs text-slate-500">每次推理请求独立记录，包含连接测试、失败与回退；新调用仅永久保存摘要，时间为北京时间。</p></div><button :disabled="loading" class="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900" @click="refresh">{{ loading ? '刷新中…' : '刷新' }}</button></div>
-    <form class="grid gap-3 rounded-xl border border-slate-200 bg-white p-4 text-sm md:grid-cols-3 xl:grid-cols-4 dark:border-slate-800 dark:bg-slate-900" @submit.prevent="search">
-      <label class="space-y-1"><span class="text-xs text-slate-500">开始时间（含）</span><input v-model="draft.start" aria-label="开始时间" type="datetime-local" class="field" /></label>
-      <label class="space-y-1"><span class="text-xs text-slate-500">结束时间（不含）</span><input v-model="draft.end" aria-label="结束时间" type="datetime-local" class="field" /></label>
-      <label class="space-y-1"><span class="text-xs text-slate-500">服务商</span><select v-model="draft.provider" class="field"><option value="">全部服务商</option><option v-for="provider in options.providers" :key="provider" :value="provider">{{ provider }}</option></select></label>
-      <label class="space-y-1"><span class="text-xs text-slate-500">模型</span><select v-model="draft.model" class="field"><option value="">全部模型</option><option v-for="model in options.models" :key="model" :value="model">{{ model }}</option></select></label>
-      <label class="space-y-1"><span class="text-xs text-slate-500">阶段</span><select v-model="draft.stage" class="field"><option value="">全部阶段</option><option v-for="stage in options.stages" :key="stage" :value="stage">{{ stageLabel(stage) }}</option></select></label>
-      <label class="space-y-1"><span class="text-xs text-slate-500">状态</span><select v-model="draft.status" class="field"><option value="">全部状态</option><option v-for="(meta, key) in callStatus" :key="key" :value="key">{{ meta.label }}</option></select></label>
-      <label class="space-y-1"><span class="text-xs text-slate-500">站点</span><select v-model="draft.site_id" class="field"><option value="">全部站点</option><option v-for="site in options.sites" :key="site.id" :value="site.id">{{ site.name }}</option></select></label>
-      <label class="space-y-1"><span class="text-xs text-slate-500">关键词</span><input v-model="draft.q" maxlength="2000" class="field" placeholder="模型、阶段、关联 ID 或错误摘要" /></label>
-      <div class="flex items-center gap-3 md:col-span-3 xl:col-span-4"><button type="submit" class="rounded-lg bg-slate-900 px-4 py-2 text-white dark:bg-sky-500 dark:text-slate-950">查询</button><button type="button" class="rounded-lg border border-slate-200 px-4 py-2 dark:border-slate-700" @click="reset">重置</button><label class="ml-auto flex items-center gap-2 text-xs text-slate-500">排序<select v-model="order" class="field !w-auto" @change="page = 1; load()"><option value="desc">最新优先</option><option value="asc">最早优先</option></select></label></div>
+    <form class="filters-grid grid gap-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900" @submit.prevent="search">
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">开始时间（含）</span><input v-model="draft.start" aria-label="开始时间" type="datetime-local" class="field" /></label>
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">结束时间（不含）</span><input v-model="draft.end" aria-label="结束时间" type="datetime-local" class="field" /></label>
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">服务商</span><select v-model="draft.provider" class="field"><option value="">全部服务商</option><option v-for="provider in options.providers" :key="provider" :value="provider">{{ provider }}</option></select></label>
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">模型</span><select v-model="draft.model" class="field"><option value="">全部模型</option><option v-for="model in options.models" :key="model" :value="model">{{ model }}</option></select></label>
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">阶段</span><select v-model="draft.stage" class="field"><option value="">全部阶段</option><option v-for="stage in options.stages" :key="stage" :value="stage">{{ stageLabel(stage) }}</option></select></label>
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">状态</span><select v-model="draft.status" class="field"><option value="">全部状态</option><option v-for="(meta, key) in callStatus" :key="key" :value="key">{{ meta.label }}</option></select></label>
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">站点</span><select v-model="draft.site_id" class="field"><option value="">全部站点</option><option v-for="site in options.sites" :key="site.id" :value="site.id">{{ site.name }}</option></select></label>
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">关键词</span><input v-model="draft.q" maxlength="2000" class="field" placeholder="模型、阶段、关联 ID 或错误摘要" /></label>
+      <div class="col-span-full flex items-center gap-2"><button type="submit" class="rounded-lg bg-slate-900 px-3 py-1.5 text-white dark:bg-sky-500 dark:text-slate-950">查询</button><button type="button" class="rounded-lg border border-slate-200 px-3 py-1.5 dark:border-slate-700" @click="reset">重置</button><label class="ml-auto flex items-center gap-2 text-[11px] text-slate-500">排序<select v-model="order" class="field !w-auto" @change="page = 1; load()"><option value="desc">最新优先</option><option value="asc">最早优先</option></select></label></div>
     </form>
     <p v-if="error" role="alert" class="text-sm text-rose-600">{{ error }} <button class="underline" @click="load">重试</button></p>
     <DataTableContainer :page="page" :page-size="pageSize" :total="total" :loading="loading" max-height-class="max-h-[calc(100vh-27rem)] min-h-[220px]" @update:page="setPage" @update:page-size="setPageSize">
@@ -92,6 +92,7 @@ onMounted(refresh);
 </template>
 
 <style scoped>
-.field { width: 100%; border: 1px solid var(--color-slate-300); border-radius: .5rem; padding: .5rem .65rem; background: transparent; }
+.field { width: 100%; border: 1px solid var(--color-slate-300); border-radius: .5rem; padding: .375rem .5rem; background: transparent; font-size: .75rem; line-height: 1rem; }
+.filters-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
 :global(.dark) .field { border-color: var(--color-slate-700); color-scheme: dark; }
 </style>

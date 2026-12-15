@@ -24,8 +24,8 @@ from ..db.models import (
 from ..errors import BusinessError
 from . import url_utils
 
-SITE_JOB_KINDS = ("site_map", "site_author", "site_collect")
-PREP_JOB_KINDS = ("site_map", "site_author")
+SITE_JOB_KINDS = ("site_map", "site_author", "site_verify", "site_collect")
+PREP_JOB_KINDS = ("site_map", "site_author", "site_verify")
 
 
 class SiteCreateInput(BaseModel):

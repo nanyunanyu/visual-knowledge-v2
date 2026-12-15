@@ -4,10 +4,11 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, File, Query, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from ..collection import runner, verifier
+from ..collection import preparation, runner, verifier
 from ..db import db_session
 from ..db.models import Site, SiteAdapter
 from ..errors import BusinessError
@@ -96,13 +97,8 @@ def save_adapter_draft(site_id: str, payload: adapters.AdapterDraftInput):
 @router.post("/sites/{site_id}/adapters/dry-run")
 def dry_run_script(site_id: str, payload: DryRunInput):
     if payload.save_if_passed:
-        return verifier.verify_and_save_script(
-            site_id,
-            script_code=payload.script_code,
-            strategy_summary=payload.strategy_summary,
-            origin="manual_edited",
-            activate_on_pass=True,
-        )
+        candidate = adapters.save_adapter_version(site_id, script_code=payload.script_code, strategy_summary=payload.strategy_summary, origin="manual_edited")
+        return JSONResponse(status_code=202, content={**runner.queue_adapter_verification(site_id, candidate["id"], activate_on_pass=True), "adapter_id": candidate["id"], "version": candidate["version"], "verification_status": "draft", "report": None, "activated": False})
     return {
         "report": verifier.dry_run_verify_script(
             site_id,
@@ -155,7 +151,7 @@ def bulk_action(payload: service.SiteBulkActionInput):
                 results["skipped"].append({"site_id": sid, "reason": getattr(exc, "detail", str(exc))})
         elif payload.action == "queue_map_and_author":
             try:
-                res = runner.queue_site_mapping(sid)
+                res = runner.queue_site_authoring(sid)
                 results["queued"].append(res)
             except Exception as exc:
                 results["skipped"].append({"site_id": sid, "reason": getattr(exc, "detail", str(exc))})
@@ -202,3 +198,22 @@ def get_import(import_id: str, status: str = "", limit: int = 50, offset: int = 
 @router.patch("/sites/imports/{import_id}/rows/{ordinal}")
 def correct_import_row(import_id: str, ordinal: int, payload: imports.CorrectSource):
     return imports.correct_row(import_id, ordinal, payload)
+
+
+class VerifyAdapterInput(BaseModel):
+    activate_on_pass: bool = False
+
+
+@router.post("/sites/{site_id}/adapters/{adapter_id}/verify", status_code=202)
+def verify_adapter(site_id: str, adapter_id: str, payload: VerifyAdapterInput | None = None):
+    return runner.queue_adapter_verification(site_id, adapter_id, activate_on_pass=bool(payload and payload.activate_on_pass))
+
+
+@router.get("/sites/{site_id}/preparation-reports")
+def list_preparation_reports(site_id: str):
+    return preparation.list_reports(site_id)
+
+
+@router.get("/sites/{site_id}/preparation-reports/{report_id}")
+def get_preparation_report(site_id: str, report_id: str):
+    return preparation.get_report(site_id, report_id)

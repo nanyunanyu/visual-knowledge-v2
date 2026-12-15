@@ -12,6 +12,7 @@ import httpx
 
 from .. import config
 from ..db import utcnow
+from ..jobs import repository as job_repo
 
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _SANDBOX_ROOT = _BACKEND_DIR / "sandbox_runner"
@@ -56,7 +57,10 @@ def check_health() -> dict[str, Any]:
 
 
 def _post(path: str, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
-    with httpx.Client(timeout=timeout) as client:
+    from .preparation import bounded_timeout
+    timeout = bounded_timeout(timeout)
+    job_repo.before_external_call()
+    with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
         resp = client.post(f"{sandbox_url()}{path}", json=payload, headers=_headers())
     if resp.status_code >= 400:
         try:
@@ -80,15 +84,19 @@ def probe_http(
     body: str | None = None,
     cookies: str = "",
     verify_tls: bool = False,
+    extraction: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    from .preparation import bounded_timeout
+    timeout = bounded_timeout(30)
+    job_repo.before_external_call()
     if sandbox_url():
         return _post(
             "/probe/http",
-            {"url": url, "method": method, "headers": headers or {}, "body": body, "cookies": cookies, "verify_tls": verify_tls},
-            timeout=45.0,
+            {"url": url, "method": method, "headers": headers or {}, "body": body, "cookies": cookies, "verify_tls": verify_tls, "timeout": timeout, "extraction": extraction or {}},
+            timeout=timeout,
         )
     _, probes = _runner()
-    return probes.probe_http(url, method=method, headers=headers, body=body, cookies=cookies, verify_tls=verify_tls)
+    return probes.probe_http(url, method=method, headers=headers, body=body, cookies=cookies, verify_tls=verify_tls, timeout=timeout, extraction=extraction)
 
 
 def probe_browser(
@@ -97,10 +105,15 @@ def probe_browser(
     wait_ms: int = 2000,
     scroll_steps: int = 1,
     click_selector: str = "",
+    actions: list[dict[str, Any]] | None = None,
+    extraction: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
     cookies: str = "",
     timeout_ms: int = 35_000,
 ) -> dict[str, Any]:
+    from .preparation import bounded_timeout
+    timeout_ms = int(bounded_timeout(timeout_ms / 1000) * 1000)
+    job_repo.before_external_call()
     if sandbox_url():
         return _post(
             "/probe/browser",
@@ -109,6 +122,8 @@ def probe_browser(
                 "wait_ms": wait_ms,
                 "scroll_steps": scroll_steps,
                 "click_selector": click_selector,
+                "actions": actions or [],
+                "extraction": extraction or {},
                 "headers": headers or {},
                 "cookies": cookies,
                 "timeout_ms": timeout_ms,
@@ -121,6 +136,8 @@ def probe_browser(
         wait_ms=wait_ms,
         scroll_steps=scroll_steps,
         click_selector=click_selector,
+        actions=actions,
+        extraction=extraction,
         extra_headers=headers,
         cookies=cookies,
         timeout_ms=timeout_ms,
@@ -136,6 +153,7 @@ def run_script(
     max_pages: int = 2,
     max_items: int = 20,
     max_events: int = 5000,
+    hard_item_limit: int = 0,
     mode: str = "trial",
     action: str = "collect",
     max_image_bytes: int = 20 * 1024 * 1024,
@@ -145,6 +163,9 @@ def run_script(
     timeout_seconds: int = 90,
     verify_trial_samples: bool = False,
 ) -> dict[str, Any]:
+    from .preparation import bounded_timeout
+    timeout_seconds = max(1, int(bounded_timeout(timeout_seconds)))
+    job_repo.before_external_call()
     payload = {
         "script_code": script_code,
         "entry_url": entry_url,
@@ -153,6 +174,7 @@ def run_script(
         "max_pages": max_pages,
         "max_items": max_items,
         "max_events": max_events,
+        "hard_item_limit": hard_item_limit,
         "mode": mode,
         "action": action,
         "max_image_bytes": max_image_bytes,
@@ -177,12 +199,16 @@ def fetch_media(
     max_bytes: int = 20 * 1024 * 1024,
     verify_tls: bool = True,
 ) -> tuple[bytes, str, str]:
+    from .preparation import bounded_timeout
+    timeout = bounded_timeout(45)
+    job_repo.before_external_call()
     if sandbox_url():
         data = _post(
             "/media/fetch",
-            {"url": url, "headers": headers or {}, "cookies": cookies, "max_bytes": max_bytes, "verify_tls": verify_tls},
-            timeout=60.0,
+            {"url": url, "headers": headers or {}, "cookies": cookies, "max_bytes": max_bytes, "verify_tls": verify_tls, "timeout": timeout},
+            timeout=timeout,
         )
         return base64.b64decode(data["content_b64"]), data["content_type"], data["final_url"]
+    job_repo.before_external_call()
     _, probes = _runner()
-    return probes.fetch_media(url, headers=headers, cookies=cookies, max_bytes=max_bytes, verify_tls=verify_tls)
+    return probes.fetch_media(url, headers=headers, cookies=cookies, max_bytes=max_bytes, verify_tls=verify_tls, timeout=timeout)

@@ -48,6 +48,7 @@ def main():
     result = fn(ctx)
     max_items = int(ctx.get("max_items") or 0)
     max_events = int(ctx.get("max_events") or 5000)
+    hard_items = int(ctx.get("hard_item_limit") or 0)
     emitted_items = 0
     emitted_events = 0
     if result is None:
@@ -62,7 +63,8 @@ def main():
         emit(event)
         if event.get("event") == "item":
             emitted_items += 1
-            if max_items and emitted_items >= max_items:
+            if (max_items and emitted_items >= max_items) or (hard_items and emitted_items >= hard_items):
+                emit({"event": "error", "fatal": False, "kind": "item_limit", "message": "Sandbox item budget reached before done"})
                 break
 
 if __name__ == "__main__":
@@ -152,6 +154,7 @@ def run_collection_script(
     max_pages: int = 2,
     max_items: int = 20,
     max_events: int = 5000,
+    hard_item_limit: int = 0,
     mode: str = "trial",
     action: str = "collect",
     max_image_bytes: int = 20 * 1024 * 1024,
@@ -175,6 +178,7 @@ def run_collection_script(
             "max_pages": max_pages,
             "max_items": max_items,
             "max_events": max_events,
+            "hard_item_limit": hard_item_limit,
             "mode": mode,
             "action": action,
             "headers": headers or {},
@@ -269,7 +273,9 @@ def run_collection_script(
                 check["error"] = str(exc)
             trial_checks.append(check)
 
+    completion = "timeout" if timed_out else ("truncated" if any(e.get("kind") in {"item_limit", "event_limit"} for e in errors) else ("error" if errors or returncode != 0 else ("complete" if done else "missing_done")))
     return {
+        "completion": completion,
         "ok": (not timed_out and returncode == 0 and not any(ev.get("fatal") for ev in errors)),
         "timed_out": timed_out,
         "returncode": returncode,

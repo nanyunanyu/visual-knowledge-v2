@@ -9,10 +9,11 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from .. import constants
+from .. import constants, jobs
+from ..errors import BusinessError
 from ..collection import sandbox_client
 from ..db import ROOT, advisory_lock, db_session, utcnow
-from ..db.models import Site, SiteAdapter, SiteAlias, SiteScope
+from ..db.models import Site, SiteAdapter, SiteAlias
 from ..sites import url_utils
 
 
@@ -63,7 +64,7 @@ def sync_collectors(collectors_dir: Path | None = None) -> dict[str, Any]:
                     license=str(manifest.get("license") or ""),
                     extra_hosts=list(manifest.get("media_hosts") or []),
                     target_subject=subject,
-                    collection_status="script_ready",
+                    collection_status="mapped",
                 )
                 db.add(site)
                 db.flush()
@@ -75,26 +76,9 @@ def sync_collectors(collectors_dir: Path | None = None) -> dict[str, Any]:
                 site.extra_hosts = sorted(set([*site.extra_hosts, *(manifest.get("media_hosts") or [])]))
                 site.updated_at = utcnow()
 
-            # Sync declared scopes
-            scopes_def = manifest.get("scopes") or [{"scope_key": "default", "label": name, "entry_url": entry_url, "estimated_items": site.estimated_total}]
-            existing_scopes = {sc.scope_key: sc for sc in db.scalars(select(SiteScope).where(SiteScope.site_id == site.id)).all()}
-            for sc_def in scopes_def:
-                skey = str(sc_def["scope_key"])
-                if skey not in existing_scopes:
-                    db.add(
-                        SiteScope(
-                            id=str(uuid4()),
-                            site_id=site.id,
-                            scope_key=skey,
-                            label=str(sc_def.get("label") or skey),
-                            entry_url=str(sc_def.get("entry_url") or entry_url),
-                            estimated_items=int(sc_def.get("estimated_items") or 0),
-                        )
-                    )
-
             # Create new adapter version if script SHA changed
-            active = db.get(SiteAdapter, site.active_adapter_id) if site.active_adapter_id else None
-            if not active or active.script_sha256 != sha:
+            active = db.scalar(select(SiteAdapter).where(SiteAdapter.site_id == site.id, SiteAdapter.script_sha256 == sha, SiteAdapter.origin == "repo_synced").order_by(SiteAdapter.version.desc()).limit(1))
+            if not active or active.script_sha256 != sha or active.manifest_json != manifest:
                 max_ver = db.scalar(select(func.coalesce(func.max(SiteAdapter.version), 0)).where(SiteAdapter.site_id == site.id)) or 0
                 ad = SiteAdapter(
                     id=str(uuid4()),
@@ -105,14 +89,17 @@ def sync_collectors(collectors_dir: Path | None = None) -> dict[str, Any]:
                     script_code=script_code,
                     script_sha256=sha,
                     strategy_summary=str(manifest.get("strategy_summary") or f"仓库同步脚本 ({slug})"),
-                    verification_status="verified",
+                    verification_status="draft",
+                    verification_policy_version=2,
                     enabled=True,
                 )
                 db.add(ad)
                 db.flush()
-                site.active_adapter_id = ad.id
-                if site.collection_status in {"discovered", "mapped"}:
-                    site.collection_status = "script_ready"
+                try:
+                    jobs.submit(db, "site_verify", scope=f"site:{site.id}", site_id=site.id, payload={"adapter_id": ad.id, "activate_on_pass": True})
+                except BusinessError:
+                    # A busy site retains its pending candidate for on-demand verification.
+                    pass
                 results.append({"slug": slug, "site_id": site.id, "adapter_version": ad.version, "action": "updated"})
             else:
                 results.append({"slug": slug, "site_id": site.id, "adapter_version": active.version, "action": "unchanged"})

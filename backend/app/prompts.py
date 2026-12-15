@@ -43,6 +43,12 @@ VISION_RECOGNITION_UNBIASED_RETRY_NOTE = (
     "仅当图片本身对所有学科都缺乏可辨专业内容、属于风景/建筑外观/日常/装饰图或模糊损坏时才返回 unrelated 或 uncertain。"
 )
 
+_IMAGE_ISSUE_POLICY = (
+    'image_issue 字段规则（优先于上文冲突规则）：仅在确认原图存在具体错误时填写错误位置、内容与纠正；'
+    '未发现明确错误时，image_issue 必须返回空字符串 ""，不要填写“无”“未发现错误”'
+    '“未见影响核心电路辨认的明显错误”等无错误结论，也不要把补充条件、一般提醒或不确定猜测作为图片错误。'
+)
+
 
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec(
@@ -87,7 +93,7 @@ _SPECS: tuple[PromptSpec, ...] = (
             "   - 普通风景照、自然风光/街景/航拍全景、普通建筑外观照/地标远景照/旅游打卡照等：画面仅能描述表层外观、构图或环境氛围，缺乏清晰的专业剖面/构造细节、测量数值、图例标注或可检验的学科规律；\n"
             "   - 普通人物照、日常静物摆拍、宣传海报、徽标或纯装饰图，以及离开标题/图外背景故事就无法从画面推出具体学科结论的图片；\n"
             "   - 存在核心逻辑错误或关键标注缺失，导致无法从图中严谨得出可靠知识点。\n"
-            "2. 图片错误核查（绝不胡编乱造）：通过前置判定后，先逐处核对图中文字、符号、公式、数值、图例、结构画法与渲染完整度。若原图存在局部可辨笔误或标错但核心知识点仍成立，必须在 image_evidence 和 explanation 中明确指出错误位置与错误内容并给出严谨纠正，同时在 image_issue 中简要概括该错误。网站图片说明如果被采用，只能解释术语或主题，不能作为图中已出现的证据。\n"
+            "2. 图片错误核查（绝不胡编乱造）：通过前置判定后，先逐处核对图中文字、符号、公式、数值、图例、结构画法与渲染完整度。若原图存在局部可辨笔误或标错但核心知识点仍成立，必须在 image_evidence 和 explanation 中明确指出错误位置与错误内容并给出严谨纠正，同时在 image_issue 中简要概括该错误；未发现明确错误时，image_issue 必须返回空字符串，不要填写无错误的说明。网站图片说明如果被采用，只能解释术语或主题，不能作为图中已出现的证据。\n"
             "3. 细化知识点：knowledge_point 只写一个明确的主知识点，表述必须严谨，写具体关系、规律或读图方法。不要写学科名、图像类型，也不要罗列图中元素。\n"
             "4. 补强图像依据：image_evidence 只写图中真实可辨的结构、符号、数值、单位、标记或位置关系，至少两项，并说明各自在图中的位置。\n"
             "5. 严谨推导、禁止过度推理：explanation 只用上述可见依据与公认学科原理解释对应关系、机制或可必然推出的结论。严禁把图中未标注或看不出的信息写成确定事实。若确需提及未明示条件，必须用“图中未标注……”或“若……”明确限定。\n"
@@ -97,7 +103,7 @@ _SPECS: tuple[PromptSpec, ...] = (
             {"token": "{{classification}}", "label": "当前记录的学科与图像类型 JSON", "suggested": True},
             {"token": "{{context_label}}", "label": "目标与来源上下文 JSON", "suggested": False},
         ),
-        system_suffix='末尾附带 JSON 格式：{"supported":true|false,"image_issue":"无或具体图片错误说明","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因"}',
+        system_suffix='末尾附带 JSON 格式：{"supported":true|false,"image_issue":"","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因"}\n' + _IMAGE_ISSUE_POLICY,
     ),
     PromptSpec(
         key="vision_expansion",
@@ -252,6 +258,8 @@ def render_prompt(
         rendered = template
     if key == "vision_recognition" and active.get(key):
         rendered = f"{rendered}\n分类规则补充（优先于上文冲突规则）：{_VISION_RECOGNITION_SUBJECT_POLICY}"
+    if key in {"vision_generation", "vision_expansion", "vision_audit_fix"}:
+        rendered = f"{rendered}\n{_IMAGE_ISSUE_POLICY}"
     return f"{rendered}{suffix}" if suffix else rendered
 
 

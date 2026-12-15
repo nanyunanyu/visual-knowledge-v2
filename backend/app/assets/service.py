@@ -10,6 +10,7 @@ from .. import constants
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Asset, AssetAnnotation, AssetEvent, AssetSourceContext, DeliveryBatch
 from ..errors import BusinessError
+from ..image_issues import normalize_image_issue
 from ..source_context import context_payload
 from ..storage import get_storage
 from ..vision import service as vision_svc
@@ -124,7 +125,7 @@ def _serialize_row(asset: Asset, ann: AssetAnnotation, source_context: AssetSour
         "image_type": ann.image_type,
         "knowledge_point": ann.knowledge_point,
         "description": ann.description,
-        "image_issue": ann.image_issue,
+        "image_issue": normalize_image_issue(ann.image_issue),
         "review_status": ann.review_status,
         "reviewer": ann.reviewer,
         "review_note": ann.review_note,

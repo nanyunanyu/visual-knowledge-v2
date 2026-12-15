@@ -101,6 +101,21 @@ def test_ingestion_and_legacy_context_serialization(collected_asset: str) -> Non
         assert build_asset_context(db.get(Asset, collected_asset))["source_description"] == CAPTION
 
 
+def test_legacy_no_issue_reports_hidden_in_detail_and_list(collected_asset: str) -> None:
+    for issue, expected in [
+        ("未见影响核心电路辨认的明显错误。", ""),
+        ("未发现明显错误。", ""),
+        ("R2 阻值标注错误，应为 100 Ω。", "R2 阻值标注错误，应为 100 Ω。"),
+        ("未见明显错误，但 R2 的单位标错。", "未见明显错误，但 R2 的单位标错。"),
+    ]:
+        with db_session() as db:
+            db.get(AssetAnnotation, collected_asset).image_issue = issue
+        assert get_asset_detail(collected_asset)["image_issue"] == expected
+        assert list_assets(AssetFilters())["items"][0]["image_issue"] == expected
+        with db_session() as db:
+            assert db.get(AssetAnnotation, collected_asset).image_issue == issue
+
+
 def test_screening_rejection_withholds_text_in_generation_and_audit(collected_asset: str, monkeypatch: pytest.MonkeyPatch) -> None:
     replies = [_screen("rejected"), {**GENERATION, "source_description_status": "helpful"}, _audit(True)]
     calls = _mock_models(monkeypatch, replies)

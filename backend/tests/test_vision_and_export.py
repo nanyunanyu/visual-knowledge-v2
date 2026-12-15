@@ -76,6 +76,20 @@ def test_accept_generation_and_audit_validation():
     assert len(aud_downgraded["blocking_issues"]) == 1
 
 
+@pytest.mark.parametrize("issue, expected", [
+    ("未见影响核心电路辨认的明显错误。", ""),
+    ("未发现明显错误。", ""),
+    ("R2 阻值标注错误，应为 100 Ω。", "R2 阻值标注错误，应为 100 Ω。"),
+])
+def test_generation_normalizes_image_issue(issue: str, expected: str):
+    accepted = vision_svc._accept_generation(
+        {"supported": True, "image_issue": issue, "knowledge_point": "主动脉弓三大分支走行",
+         "image_evidence": LONG_EVIDENCE, "explanation": LONG_EXPLANATION},
+        "基础医学", "解剖示意图",
+    )
+    assert accepted["image_issue"] == expected
+
+
 def test_pipeline_audit_connection_failure_clears_running_state(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
     site = create_site(SiteCreateInput(name="Audit Failure Lab", entry_url="https://audit.example.org/", license="CC0"))
     with db_session() as db:

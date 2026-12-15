@@ -16,6 +16,7 @@ from .. import config, constants, jobs, prompts
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Asset, AssetAnnotation, AssetEvent, AssetSourceContext, Site
 from ..errors import BusinessError
+from ..image_issues import normalize_image_issue
 from ..usage import model_call_chain, usage_context
 from ..llm import client as llm_client
 from ..storage import get_storage
@@ -135,15 +136,6 @@ def _parse_json_dict(res: dict[str, Any]) -> dict[str, Any]:
     return parsed
 
 
-def _normalize_image_issue(raw_issue: Any) -> str:
-    if not isinstance(raw_issue, str):
-        return ""
-    cl = raw_issue.strip()
-    if not cl or cl.lower() in {"无", "没有", "无明显错误", "未发现错误", "正常", "none", "n/a", "null"}:
-        return ""
-    return cl[:1000]
-
-
 def _accept_generation(parsed: dict[str, Any], subject: str, image_type: str) -> dict[str, str]:
     supported_val = parsed.get("supported")
     if isinstance(supported_val, str):
@@ -153,7 +145,7 @@ def _accept_generation(parsed: dict[str, Any], subject: str, image_type: str) ->
         elif low == "true":
             supported_val = True
     if supported_val is False:
-        image_issue = _normalize_image_issue(parsed.get("image_issue"))
+        image_issue = normalize_image_issue(parsed.get("image_issue"))
         reason = str(parsed.get("reason") or image_issue or "").strip()[:500]
         raise _UnsupportedImage(reason or "图片内容不足以生成合适的知识点", image_issue=image_issue)
     if supported_val is not True:
@@ -172,7 +164,7 @@ def _accept_generation(parsed: dict[str, Any], subject: str, image_type: str) ->
     except ValueError as exc:
         raise _DraftProblem("模型输出字段不完整或长度不符合要求", 0, parsed) from exc
 
-    image_issue = _normalize_image_issue(parsed.get("image_issue"))
+    image_issue = normalize_image_issue(parsed.get("image_issue"))
 
     han = _han_count(explanation)
     draft = {"supported": True, "image_issue": image_issue, "knowledge_point": kp, "image_evidence": evidence, "explanation": explanation}
@@ -434,7 +426,7 @@ def _run_generation_encoded(
 ) -> dict[str, Any]:
     base, api_key, model = settings
     classification = json.dumps({"学科": subject, "图像类型": image_type or "专业图像"}, ensure_ascii=False)
-    gen_suffix = '\n只返回 JSON：{"supported":true|false,"image_issue":"无或具体图片错误说明","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因","source_description_status":"missing|unassessed|helpful|limited|rejected","source_description_reason":"..."}'
+    gen_suffix = '\n只返回 JSON：{"supported":true|false,"image_issue":"","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因","source_description_status":"missing|unassessed|helpful|limited|rejected","source_description_reason":"..."}'
     base_prompt = prompts.render_prompt(
         "vision_generation",
         {"classification": classification, "context_label": json.dumps({k: v for k, v in context.items() if not k.startswith("source_description")}, ensure_ascii=False)},
@@ -541,8 +533,9 @@ def _run_audit_encoded(
     base, api_key, model, effort = settings
     classification = json.dumps({"大类": annotation["discipline"], "学科": annotation["subfield"], "图像类型": annotation["image_type"]}, ensure_ascii=False)
     ann_payload: dict[str, Any] = {"knowledge_point": annotation["knowledge_point"], "description": annotation["description"]}
-    if annotation.get("image_issue"):
-        ann_payload["image_issue"] = annotation["image_issue"]
+    image_issue = normalize_image_issue(annotation.get("image_issue"))
+    if image_issue:
+        ann_payload["image_issue"] = image_issue
     prompt = prompts.render_prompt(
         "vision_audit",
         {
@@ -936,7 +929,7 @@ def analyze_image_bytes(
         discipline = str(ann_in.get("discipline") or "待分类").strip() or "待分类"
         subfield = str(ann_in.get("subfield") or "待分类").strip() or "待分类"
         image_type = str(ann_in.get("image_type") or "专业图像").strip() or "专业图像"
-        image_issue = str(ann_in.get("image_issue") or "").strip()
+        image_issue = normalize_image_issue(ann_in.get("image_issue"))
         audit_res = _run_audit_encoded(
             encoded_1600,
             context,

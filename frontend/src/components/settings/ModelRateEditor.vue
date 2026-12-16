@@ -84,7 +84,7 @@ function restore() {
     await deleteConnectionRate(props.providerId, props.modelId, current.revision);
     applyStatus(await getConnectionRate(props.providerId, props.modelId));
     emit("changed");
-    toast.success("已恢复共用默认价");
+    toast.success(status.value?.source === "shared" ? "已恢复通用费率" : "已删除专属费率，当前未定价");
   });
 }
 
@@ -96,7 +96,7 @@ watch(() => [props.providerId, props.modelId], load, { immediate: true });
     <p v-if="error" role="alert" class="text-red-600 dark:text-red-400">{{ error }}</p>
     <template v-if="status">
       <div class="rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-950">
-        <p class="font-medium">{{ { connection: "生效价 · 连接专属", shared: "生效价 · 共用默认", unpriced: "未定价" }[status.source] }}</p>
+        <p class="font-medium">{{ { connection: "生效价 · 连接专属", shared: "生效价 · 通用费率", unpriced: "未定价" }[status.source] }}</p>
         <p class="text-xs text-slate-500">{{ status.currency }} / 百万 Token
           <template v-if="effective"> · 输入 {{ effective.input_price_per_million }} · 输出 {{ effective.output_price_per_million }} · 缓存读取 {{ effective.cache_read_price_per_million ?? effective.input_price_per_million }}</template>
         </p>
@@ -122,7 +122,7 @@ watch(() => [props.providerId, props.modelId], load, { immediate: true });
           <button type="button" class="rounded border border-slate-200 px-3 py-1.5 text-xs disabled:opacity-50 dark:border-slate-700"
             :disabled="!!busy || !quoteAvailable" @click="fetchQuote">{{ busy === "quote" ? "查询中…" : "查询参考价" }}</button>
           <button v-if="status.connection_rate" type="button" class="rounded border border-slate-200 px-3 py-1.5 text-xs disabled:opacity-50 dark:border-slate-700"
-            :disabled="!!busy" @click="restore">恢复共用默认</button>
+            :disabled="!!busy" @click="restore">{{ status.shared_rate ? '恢复通用费率' : '删除专属费率' }}</button>
           <button type="submit" class="ml-auto rounded bg-slate-900 px-3 py-1.5 text-xs text-white disabled:opacity-50 dark:bg-sky-600"
             :disabled="!!busy">保存专属费率</button>
         </div>

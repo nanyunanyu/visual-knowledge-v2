@@ -40,7 +40,11 @@ def _load(db) -> tuple[BillingSettingsInput, RateBook]:
 
 
 def _shared_rate(shared: BillingSettingsInput, address: str, model: str) -> ModelRate | None:
-    return next((rate for rate in shared.rates if rate.provider == address and rate.model == model), None)
+    matches = [rate for rate in shared.rates if rate.model == model.strip()]
+    if len(matches) == 1:
+        return matches[0]
+    # Multiple old prices for the same ID must stay scoped until explicitly reconciled.
+    return next((rate for rate in matches if rate.provider == address), None)
 
 
 def effective_rate(address: str, model: str, provider_id: str | None = None) -> tuple[TokenRate | None, str]:
@@ -63,7 +67,7 @@ def _target(provider_id: str, model_id: str, catalog=None):
 
 def _public_rate(shared, book, conn, model_id, model) -> dict:
     override = book.rates.get(model_id)
-    fallback = _shared_rate(shared, _normalize_provider(conn.base_url), model.upstream_id) if conn.base_url else None
+    fallback = _shared_rate(shared, _normalize_provider(conn.base_url) if conn.base_url else "", model.upstream_id)
     active = override if override and override.currency == shared.currency else None
     return {
         "revision": book.revision, "currency": shared.currency,

@@ -281,7 +281,12 @@ def test_check_overlapping_an_edit_cannot_publish_stale_status(settings_api, mon
     assert api.get(ROOT).json()["bindings"]["vision"]["check"] is None
 
 
-def test_connection_prices_snapshot_actual_connection_and_fallback(settings_api, monkeypatch):
+@pytest.mark.parametrize("other_base,legacy", [
+    ("https://one.example/v1", True),
+    ("https://two.example/v1", True),
+    ("https://two.example/v1", False),
+])
+def test_connection_prices_snapshot_actual_connection_and_fallback(settings_api, monkeypatch, other_base, legacy):
     from decimal import Decimal
     from sqlalchemy import select
 
@@ -291,12 +296,14 @@ def test_connection_prices_snapshot_actual_connection_and_fallback(settings_api,
     api = settings_api
     state, first = add_connection(api, name="Team A")
     state, first_model = add_model(api, state, first, "same")
-    state, second = add_connection(api, state["revision"], name="Team B")
+    state, second = add_connection(api, state["revision"], name="Team B", base=other_base)
     state, second_model = add_model(api, state, second, "same")
     state = bind(api, state, "main", first_model)
     state = bind(api, state, "sub", second_model)
-    shared = {"provider": "https://one.example/v1", "model": "same", "currency": "USD",
+    shared = {"model": "same", "currency": "USD",
               "input_price_per_million": 2, "output_price_per_million": 4, "cache_read_price_per_million": 1}
+    if legacy:
+        shared["provider"] = "https://one.example/v1"
     assert api.put("/api/v1/alerts/billing-rates", json={"currency": "USD", "rates": [shared]}).status_code == 200
     route_a = f"{ROOT}/rates/{first}/{first_model}"
     route_b = f"{ROOT}/rates/{second}/{second_model}"
@@ -336,6 +343,29 @@ def test_connection_prices_snapshot_actual_connection_and_fallback(settings_api,
     assert len(records) == 2
     assert {row["provider_connection_name"] for row in records} == {"Team A"}
     assert {row["provider"] for row in records} == {"https://one.example/v1"}
+
+
+def test_legacy_conflicts_stay_scoped_until_resolved(settings_api):
+    from app.billing.connection_rates import effective_rate
+    from app.billing.settings import BILLING_KEY
+
+    one, two, third = "https://one.example", "https://two.example", "https://third.example"
+    rates = [{"provider": base, "model": "same", "input_price_per_million": price, "output_price_per_million": 4}
+             for base, price in [(one, 1), (two, 2)]]
+    with db_session() as db:
+        db.merge(AppSetting(key=BILLING_KEY, value=json.dumps({"rates": rates})))
+    api = settings_api
+    assert api.patch("/api/v1/alerts/billing-settings", json={"daily_budget": 12}).status_code == 200
+    assert effective_rate(one, "same")[0].input_price_per_million == 1
+    assert effective_rate(two, "same")[0].input_price_per_million == 2
+    assert effective_rate(third, "same")[0] is None
+    url = "/api/v1/alerts/billing-rates"
+    assert api.put(url, json={"rates": rates}).status_code == 422
+    generic = {"model": " same ", "input_price_per_million": 0, "output_price_per_million": 0}
+    assert api.put(url, json={"rates": [generic, {**generic, "model": "same"}]}).status_code == 422
+    assert api.put(url, json={"rates": [generic]}).json()["daily_budget"] == 12
+    assert effective_rate(third, "same")[0].input_price_per_million == 0
+    assert effective_rate(one, "other")[0] is None
 
 
 def test_inactive_currency_price_is_kept_without_charging_it(settings_api):

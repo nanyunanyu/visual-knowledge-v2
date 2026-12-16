@@ -50,14 +50,14 @@ onMounted(load);
 </script>
 
 <template>
-  <section class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-sm dark:border-slate-800 dark:bg-slate-900">
+  <section class="settings-card space-y-3 text-sm">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="font-semibold">模型专属费率</h2>
+      <h2 class="font-semibold">连接专属费率</h2>
       <button type="button" :disabled="loading" class="rounded border border-slate-200 px-3 py-1.5 text-xs dark:border-slate-700" @click="load">刷新</button>
     </div>
     <p v-if="error" role="alert" class="text-red-600 dark:text-red-400">{{ error }}</p>
     <p v-else-if="loading && !data" class="text-slate-500">加载中…</p>
-    <p v-else-if="!data?.rates.length" class="text-slate-500">尚无专属费率。在模型目录中打开模型的「费用」添加。</p>
+    <p v-else-if="!data?.rates.length" class="text-xs leading-5 text-slate-500">尚无专属费率。如需单独定价，请在「服务商与模型」中打开模型的「费用」。</p>
     <ul v-else class="divide-y divide-slate-100 dark:divide-slate-800">
       <li v-for="rate in data.rates" :key="rate.model_id" class="flex flex-wrap items-center justify-between gap-2 py-2">
         <div class="min-w-0">

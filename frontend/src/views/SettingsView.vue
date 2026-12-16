@@ -17,6 +17,7 @@ const visited = reactive(new Set<SettingsSection>());
 const configuration = shallowRef<Awaited<ReturnType<typeof getSettings>> | null>(null);
 const loadError = ref("");
 const loading = ref(false);
+const ratesRevision = ref(0);
 const activeSection = computed(() => settingsSections.find(({ id }) => id === props.section));
 const isFlowSection = computed(() => props.section === "collector" || props.section === "prompts");
 const isModelPanel = computed(() => props.section === "providers" || props.section === "tasks");
@@ -107,8 +108,8 @@ watch(() => props.section, (section) => {
         :section="section === 'tasks' || section === 'providers' ? section : null"
       />
       <div v-if="section === 'rates'" class="space-y-4">
-        <ConnectionRatesOverview />
-        <SharedRatesCard />
+        <SharedRatesCard @saved="ratesRevision++" />
+        <ConnectionRatesOverview :key="ratesRevision" />
       </div>
       <AlertSettingsPanel v-if="section === 'alerts'" />
     </div>

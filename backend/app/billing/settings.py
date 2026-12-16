@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from .. import config
 from ..db import advisory_lock, db_session
@@ -31,7 +31,8 @@ class TokenRate(BaseModel):
 
 
 class ModelRate(TokenRate):
-    provider: str = Field(min_length=1, max_length=500)
+    # Retained for reading address-scoped prices saved by earlier versions.
+    provider: str = Field(default="", max_length=500)
     model: str = Field(min_length=1, max_length=200)
 
     @field_validator("model", mode="before")
@@ -42,7 +43,8 @@ class ModelRate(TokenRate):
     @field_validator("provider")
     @classmethod
     def normalize_provider(cls, value: str) -> str:
-        return _normalize_provider(value)
+        return _normalize_provider(value) if value else ""
+
 
 class BudgetInput(BaseModel):
     daily_budget: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -59,10 +61,16 @@ class SharedRatesInput(BaseModel):
         return value.upper()
 
     @model_validator(mode="after")
-    def validate_rates(self):
-        keys = [(r.provider, r.model) for r in self.rates]
-        if len(keys) != len(set(keys)):
-            raise ValueError("同一服务商和模型只能配置一组费率")
+    def validate_rates(self, info: ValidationInfo):
+        seen: dict[str, set[str]] = {}
+        for rate in self.rates:
+            providers = seen.setdefault(rate.model, set())
+            if providers and not (
+                (info.context or {}).get("allow_legacy_rates")
+                and rate.provider and "" not in providers and rate.provider not in providers
+            ):
+                raise ValueError("每个模型 ID 只能配置一组通用费率")
+            providers.add(rate.provider)
         if any(r.currency != self.currency for r in self.rates):
             raise ValueError("费率币种必须与预算币种一致")
         return self
@@ -89,7 +97,7 @@ def billing_settings() -> dict[str, Any]:
 
 def parse_billing_settings(raw: str) -> BillingSettingsInput:
     try:
-        return BillingSettingsInput.model_validate_json(raw)
+        return BillingSettingsInput.model_validate_json(raw, context={"allow_legacy_rates": True})
     except ValueError:
         return BillingSettingsInput()
 
@@ -106,6 +114,10 @@ def update_billing_settings(payload: BudgetInput | SharedRatesInput) -> dict[str
         advisory_lock(db, BILLING_KEY)
         row = db.get(AppSetting, BILLING_KEY)
         current = parse_billing_settings(row.value if row else "{}")
-        updated = BillingSettingsInput.model_validate({**current.model_dump(), **payload.model_dump()})
+        # Budget-only edits must preserve unresolved legacy prices.
+        updated = BillingSettingsInput.model_validate(
+            {**current.model_dump(), **payload.model_dump()},
+            context={"allow_legacy_rates": isinstance(payload, BudgetInput)},
+        )
         db.merge(AppSetting(key=BILLING_KEY, value=updated.model_dump_json()))
         return updated.model_dump(mode="json")

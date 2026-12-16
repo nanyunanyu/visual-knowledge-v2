@@ -37,13 +37,21 @@ const catalogOpen = ref(false);
 const catalog = ref<ModelDetails[]>([]);
 const catalogRevision = ref(0);
 const catalogQuery = ref("");
-const checkedModels = ref<string[]>([]);
-const fetchedModels = computed(() => {
-  const installed = new Set(provider.value?.models.map((model) => model.upstream_id));
+const checkedNewModels = ref<string[]>([]);
+const installedModels = computed(() => new Map(
+  provider.value?.models.map((model) => [model.upstream_id, model]),
+));
+const catalogModels = computed(() => {
+  const models = [
+    ...installedModels.value.values(),
+    ...catalog.value.filter((model) => !installedModels.value.has(model.upstream_id)),
+  ];
   const query = catalogQuery.value.trim().toLowerCase();
-  return catalog.value.filter((model) =>
-    !installed.has(model.upstream_id) && `${model.upstream_id} ${model.name}`.toLowerCase().includes(query));
+  return models.filter((model) => `${model.upstream_id} ${model.name}`.toLowerCase().includes(query));
 });
+const modelsToImport = computed(() => catalog.value.filter((model) =>
+  !installedModels.value.has(model.upstream_id) && checkedNewModels.value.includes(model.upstream_id),
+));
 
 const modelOpen = ref(false);
 const modelTab = ref<"basic" | "rate">("basic");
@@ -155,7 +163,7 @@ function pullModels() {
     catalog.value = result.models;
     catalogRevision.value = result.revision;
     catalogQuery.value = "";
-    checkedModels.value = [];
+    checkedNewModels.value = [];
     catalogOpen.value = true;
   });
 }
@@ -167,7 +175,8 @@ function importModels() {
     toast.error("模型配置已更新，请重新载入并拉取目录");
     return;
   }
-  const models = catalog.value.filter((model) => checkedModels.value.includes(model.upstream_id));
+  const models = modelsToImport.value;
+  if (!models.length || models.length > 500) return;
   return run("import", async () => {
     applyState(await saveConnectionModels(current.id, catalogRevision.value, models));
     catalogOpen.value = false;
@@ -419,19 +428,21 @@ onMounted(() => { void load(); void refreshSearch(); });
       </div>
     </section>
 
-    <AppDialog v-model:open="catalogOpen" title="导入服务商模型" description="勾选要添加到当前连接的模型。" max-width="max-w-2xl">
+    <AppDialog v-model:open="catalogOpen" title="导入服务商模型" description="已添加的模型会保留勾选。勾选其他模型可加入当前连接。" max-width="max-w-2xl">
       <input v-model="catalogQuery" class="control" aria-label="搜索拉取的模型" placeholder="搜索模型名称或 ID" />
-      <p v-if="!fetchedModels.length" class="py-3 text-sm text-slate-500">暂无可导入的匹配模型</p>
+      <p v-if="!catalogModels.length" class="py-3 text-sm text-slate-500">暂无匹配模型</p>
       <div v-else class="my-2 max-h-72 space-y-1 overflow-y-auto">
-        <label v-for="model in fetchedModels" :key="model.upstream_id" class="flex items-start gap-2 p-1 text-sm">
-          <input v-model="checkedModels" type="checkbox" :value="model.upstream_id" :disabled="!!busy" class="mt-1" />
+        <label v-for="model in catalogModels" :key="model.upstream_id" class="flex items-start gap-2 p-1 text-sm">
+          <input v-if="installedModels.has(model.upstream_id)" type="checkbox" checked disabled class="mt-1" />
+          <input v-else v-model="checkedNewModels" type="checkbox" :value="model.upstream_id" :disabled="!!busy" class="mt-1" />
           <span class="break-all">{{ model.upstream_id }} <span v-if="model.name" class="text-slate-500">· {{ model.name }}</span></span>
+          <span v-if="installedModels.has(model.upstream_id)" class="shrink-0 text-xs text-slate-500">已添加</span>
         </label>
       </div>
-      <button type="button" class="action primary" :disabled="!!busy || !checkedModels.length || checkedModels.length > 500" @click="importModels">
-        添加 {{ checkedModels.length }} 个模型
+      <button type="button" class="action primary" :disabled="!!busy || !modelsToImport.length || modelsToImport.length > 500" @click="importModels">
+        添加 {{ modelsToImport.length }} 个模型
       </button>
-      <p v-if="checkedModels.length > 500" class="mt-2 text-xs text-slate-500">一次最多可添加 500 个模型。</p>
+      <p v-if="modelsToImport.length > 500" class="mt-2 text-xs text-slate-500">一次最多可添加 500 个模型。</p>
     </AppDialog>
 
     <AppDialog v-model:open="modelOpen" :title="editableId ? '编辑模型' : '手动添加模型'" :description="modelDraft.upstream_id || '填写上游模型信息。'" max-width="max-w-2xl">

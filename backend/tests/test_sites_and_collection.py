@@ -13,11 +13,11 @@ from fastapi.testclient import TestClient
 
 from datetime import timedelta
 from app import jobs
-from app.collection import mapper, sandbox_client, script_author
+from app.collection import mapper, preparation, sandbox_client, script_author
 from app.collection.runner import enqueue_due_scheduled_site, queue_site_collection
 from app.collection.verifier import verify_and_save_script
 from app.db import db_session, utcnow
-from app.db.models import Asset, CollectionRun, Site, SiteScope, SiteAdapter
+from app.db.models import AppSetting, Asset, CollectionRun, PreparationReport, Site, SiteScope, SiteAdapter
 from app.errors import BusinessError
 from app.jobs.service import COLLECT_CIRCUIT_BREAKER_THRESHOLD, COLLECT_FAILURE_BACKOFF_MINUTES
 from app.main import app
@@ -33,10 +33,13 @@ def test_access_gate_groups_site_as_blocked_and_preserves_progress(isolated_env:
     for site in (locked, ordinary):
         patch_site(site["id"], SitePatchInput(collection_status="mapped"))
     monkeypatch.setattr(mapper, "map_site", lambda *args, **kwargs: {"status": "mapped", "manifest": {"status": "ready"}})
-    monkeypatch.setattr(
-        script_author.llm_agent, "run_agent_tool_loop",
-        lambda *args, **kwargs: {"status": "manual", "notes": "需要登录后查看图库"},
-    )
+
+    def login_wall(*args, **kwargs):
+        probe = kwargs["toolbox"].call("probe_http", {})
+        return {"status": "manual", "notes": "需要登录后查看图库", "evidence_ids": [probe["evidence_id"]]}
+
+    monkeypatch.setattr(sandbox_client, "probe_http", lambda *args, **kwargs: {"status": 401})
+    monkeypatch.setattr(script_author.llm_agent, "run_agent_tool_loop", login_wall)
     author = client.post(f"/api/v1/sites/{locked['id']}/author").json()
     jobs.execute(author["job_id"], heartbeat=False)
     assert jobs.get(author["job_id"])["error_code"] == 409
@@ -67,6 +70,96 @@ def test_access_gate_groups_site_as_blocked_and_preserves_progress(isolated_env:
     assert patched["collection_status"] == "blocked"
     assert client.post(f"/api/v1/sites/{ordinary['id']}/author").status_code == 409
     assert patch_site(ordinary["id"], SitePatchInput(access_policy="auto"))["collection_status"] == "mapped"
+
+
+@pytest.mark.parametrize("action,http_status", [("map", 200), ("author", 200), ("author", 403), ("collect", 200)])
+def test_probe_limit_is_a_preparation_failure_not_an_access_block(isolated_env, monkeypatch, action, http_status):
+    client = TestClient(app)
+    site = create_site(SiteCreateInput(name="Public Atlas", entry_url="https://atlas.example.org/"))
+    with db_session() as db:
+        db.add(AppSetting(key="collector.prepare_probe_limit", value="4"))
+    def probe(url, **kwargs):
+        return {"status": http_status if url.endswith("/charts") else 200}
+
+    monkeypatch.setattr(sandbox_client, "probe_http", probe)
+
+    def incomplete(*args, toolbox, stage, schema, **kwargs):
+        assert "incomplete" in schema["properties"]["status"]["enum"]
+        if stage == "mapping" and action != "map":
+            return {"status": "ready", "evidence_ids": [preparation.current().receipts[0]["id"]]}
+        probe = toolbox.call("probe_http", {"url": "https://atlas.example.org/charts"})
+        assert probe["probes_remaining"] == 0
+        with pytest.raises(BusinessError, match="验收预留 2 次"):
+            toolbox.call("probe_http", {})
+        return {
+            "status": "incomplete" if action == "collect" else "manual",
+            "notes": "缺少图表栏目凭据，未发现登录限制",
+            "evidence_ids": [probe["evidence_id"]],
+        }
+
+    monkeypatch.setattr(script_author.llm_agent, "run_agent_tool_loop", incomplete)
+    path = f"/api/v1/sites/{site['id']}"
+    job_id = client.post(f"{path}/{action}").json()["job_id"]
+    jobs.execute(job_id, heartbeat=False)
+    job = jobs.get(job_id)
+    assert job["status"] == "failed" and job["error_code"] == 422
+    assert "探测预算已耗尽" in job["error"] and "图表栏目" in job["error"]
+    detail = client.get(path).json()
+    assert not detail["access_block_reason"] and not detail["active_adapter_id"]
+    assert detail["collection_status"] == ("discovered" if action == "map" else "mapped")
+    with db_session() as db:
+        report = db.query(PreparationReport).filter_by(job_id=job_id).one()
+        assert report.data["budget"]["probes"] == 2
+        assert report.data["stop_reason"] == job["error"]
+
+
+@pytest.mark.parametrize("action,status,final_path,blocked", [
+    ("map", 200, "/login", True),
+    ("map", 403, "/", True),
+    ("author", 401, "/", True),
+    ("map", 400, "/", False),
+    ("map", 200, "/", False),
+])
+def test_manual_mapping_requires_access_evidence(isolated_env, monkeypatch, action, status, final_path, blocked):
+    base = "https://gallery.example.org"
+    site = create_site(SiteCreateInput(name="Gallery", entry_url=base + "/"))
+    monkeypatch.setattr(sandbox_client, "probe_http", lambda *args, **kwargs: {
+        "status": status, "final_url": base + final_path,
+    })
+
+    def manual(*args, **kwargs):
+        receipt = preparation.current().receipts[0]
+        return {"status": "manual", "notes": "需要登录", "evidence_ids": [receipt["id"]]}
+
+    monkeypatch.setattr(mapper.llm_agent, "run_agent_tool_loop", manual)
+    client = TestClient(app)
+    path = f"/api/v1/sites/{site['id']}"
+    job_id = client.post(f"{path}/{action}").json()["job_id"]
+    jobs.execute(job_id, heartbeat=False)
+    detail = client.get(path).json()
+    assert bool(detail["access_block_reason"]) == blocked
+    assert (detail["collection_status"] == "blocked") == blocked
+    if action == "author":
+        assert jobs.get(job_id)["error_code"] == 409
+    if not blocked:
+        assert "缺少可核实的访问限制凭据" in jobs.get(job_id)["error"]
+
+
+def test_incomplete_repair_keeps_candidate_without_blocking_site(isolated_env, monkeypatch):
+    site = create_site(SiteCreateInput(name="Repair Atlas", entry_url="https://repair.example.org/"))
+    monkeypatch.setattr(mapper, "map_site", lambda *args, **kwargs: {"status": "mapped", "manifest": {"status": "ready"}})
+    replies = iter([
+        {"status": "ready", "script_code": "def collect(ctx): yield {}"},
+        {"status": "manual", "notes": "仍缺分页证据", "evidence_ids": ["invented"]},
+    ])
+    monkeypatch.setattr(script_author.llm_agent, "run_agent_tool_loop", lambda *args, **kwargs: next(replies))
+    monkeypatch.setattr(sandbox_client, "validate_script", lambda code: None)
+    monkeypatch.setattr(script_author.verifier, "verify_and_save_script", lambda *args, **kwargs: {
+        "verification_status": "suspect", "activated": False, "adapter_id": "candidate", "report": {},
+    })
+    result = script_author.author_site_script(site["id"])
+    assert result["adapter_id"] == "candidate" and not result["activated"]
+    assert "脚本编写未完成" in result["stop_reason"] and "仍缺分页证据" in result["stop_reason"]
 
 
 def test_login_gate_pauses_automatic_collection_with_existing_progress(isolated_env: Path, monkeypatch):

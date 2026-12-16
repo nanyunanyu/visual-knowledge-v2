@@ -15,3 +15,10 @@ class SiteAccessBlocked(BusinessError):
 
     def __init__(self, detail: str):
         super().__init__(409, detail)
+
+
+class PreparationIncomplete(BusinessError):
+    """The agent lacks evidence to finish mapping or authoring."""
+
+    def __init__(self, detail: str):
+        super().__init__(422, detail)

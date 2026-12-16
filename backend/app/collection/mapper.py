@@ -133,12 +133,13 @@ def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) ->
         stage="mapping",
     )
 
+    ctx.manifest = manifest
+    ctx.check_agent_result(manifest, "mapping")
     ctx.validate_refs(manifest.get("evidence_ids") or [], successful=manifest.get("status") == "ready")
     for scope in manifest.get("scopes") or []:
         if scope.get("evidence_ids"):
             ctx.validate_refs(scope["evidence_ids"])
     manifest["entry_url"] = entry_url
-    ctx.manifest = manifest
     ctx.persist()
     if manifest.get("status") == "manual":
         reason = config.redact_secrets(access.access_gate_message(manifest.get("notes")))[:1000]

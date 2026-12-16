@@ -17,10 +17,31 @@ from sqlalchemy import select
 from .. import config, jobs
 from ..db import db_session, utcnow
 from ..db.models import PreparationReport, Site
-from ..errors import BusinessError
+from ..errors import BusinessError, PreparationIncomplete
 
 POLICY_VERSION = 2
 _current: ContextVar[Preparation | None] = ContextVar("preparation", default=None)
+
+
+def _access_barrier(url: str, result: dict[str, Any]) -> str:
+    status = result.get("status")
+    if status in (401, 402, 403):
+        return f"HTTP {status}"
+    if status != 200:
+        return ""
+    # A link to a login page in a public page's navigation is not a gate.
+    final_path = urlsplit(result.get("final_url") or url).path.rstrip("/")
+    if final_path != urlsplit(url).path.rstrip("/") and re.search(
+        r"/(login|sign[-_]?in|captcha|paywall)$", final_path, re.I
+    ):
+        return "跳转至访问验证页"
+    if re.search(
+        r"^(?:log[ -]?in\b|sign[ -]?in\b|access denied\b|captcha\b|verify you are human\b|"
+        r"subscription required\b|请先登录|登录验证|验证码|访问被拒绝|人机验证|需要订阅)",
+        str(result.get("title") or "").strip(), re.I,
+    ):
+        return "访问验证页标题"
+    return ""
 
 
 def safe_url(value: str) -> str:
@@ -71,6 +92,7 @@ class Preparation:
         self.raw: dict[str, dict[str, Any]] = {}
         self.counts = {"probes": 0, "turns": 0, "trials": 0, "repairs": 0}
         self.stage_probes: dict[str, int] = {}
+        self.probe_limit_hit = False
         self.manifest: dict[str, Any] = {}
         self.verification: dict[str, Any] = {}
         self.adapter_id: str | None = None
@@ -103,35 +125,71 @@ class Preparation:
         if self.remaining(preparing=preparing) < 1:
             raise BusinessError(408, "准备任务已达到时间预算，已保留证据、候选和报告")
 
+    def _probe_reserve(self) -> int:
+        if self.phase in {"prepare", "mapping", "authoring"}:
+            return min(12, max(2, self.options["prepare_probe_limit"] // 3))
+        return 0
+
+    def remaining_probes(self, stage: str) -> int:
+        remaining = self.options["prepare_probe_limit"] - self._probe_reserve() - self.counts["probes"]
+        if stage in {"mapping", "authoring"}:
+            key = "prepare_mapping_probe_limit" if stage == "mapping" else "prepare_author_probe_limit"
+            remaining = min(remaining, self.options[key] - self.stage_probes.get(stage, 0))
+        return max(0, remaining)
+
+    def probe_limit_message(self, stage: str) -> str:
+        limit = self.options["prepare_probe_limit"]
+        reserve = self._probe_reserve()
+        used = self.counts["probes"]
+        if used >= limit - reserve:
+            return f"探测预算已耗尽（已用 {used} 次，总计 {limit} 次，验收预留 {reserve} 次）"
+        label = "盘点" if stage == "mapping" else "编写"
+        return f"{label}探测预算已耗尽（已用 {self.stage_probes.get(stage, 0)} 次）"
+
     def consume(self, kind: str, *, stage: str = "") -> None:
         self.check(
             preparing=kind in {"probes", "turns", "trials"}
             and self.phase in {"prepare", "mapping", "authoring"}
         )
-        limit_key = {
-            "probes": "prepare_probe_limit",
-            "turns": "prepare_turn_limit",
-            "trials": "prepare_trial_limit",
-            "repairs": "prepare_max_repairs",
-        }[kind]
-        reserve = (
-            min(12, max(2, self.options["prepare_probe_limit"] // 3))
-            if kind == "probes" and self.phase in {"prepare", "mapping", "authoring"}
-            else 0
-        )
-        if self.counts[kind] >= self.options[limit_key] - reserve:
-            raise BusinessError(422, f"{kind} 预算已耗尽")
-        if kind == "probes" and stage in {"mapping", "authoring"}:
-            key = (
-                "prepare_mapping_probe_limit"
-                if stage == "mapping"
-                else "prepare_author_probe_limit"
-            )
-            if self.stage_probes.get(stage, 0) >= self.options[key]:
-                raise BusinessError(422, f"{stage} 探测预算已耗尽")
-            self.stage_probes[stage] = self.stage_probes.get(stage, 0) + 1
+        if kind == "probes":
+            if not self.remaining_probes(stage):
+                self.probe_limit_hit = True
+                raise PreparationIncomplete(self.probe_limit_message(stage))
+            if stage in {"mapping", "authoring"}:
+                self.stage_probes[stage] = self.stage_probes.get(stage, 0) + 1
+        else:
+            limit_key = {
+                "turns": "prepare_turn_limit",
+                "trials": "prepare_trial_limit",
+                "repairs": "prepare_max_repairs",
+            }[kind]
+            if self.counts[kind] >= self.options[limit_key]:
+                raise BusinessError(422, f"{kind} 预算已耗尽")
         self.counts[kind] += 1
         self.persist()
+
+    def check_agent_result(self, result: dict[str, Any], stage: str) -> None:
+        status = result.get("status")
+        if status in ("ready", "no_images"):
+            return
+        # Only current-task probe responses can corroborate an access barrier.
+        if status == "manual" and not self.probe_limit_hit:
+            refs = result.get("evidence_ids")
+            valid_refs = isinstance(refs, list) and all(isinstance(ref, str) and ref in self.raw for ref in refs)
+            if valid_refs and any(
+                r["stage"] == stage and r.get("access_barrier") and r["id"] in refs for r in self.receipts
+            ):
+                return
+        label = "站点盘点" if stage == "mapping" else "脚本编写"
+        reasons = []
+        if not self.remaining_probes(stage):
+            reasons.append(self.probe_limit_message(stage))
+        elif status == "manual":
+            reasons.append("缺少可核实的访问限制凭据")
+        if result.get("notes"):
+            reasons.append(str(result["notes"]).strip())
+        detail = compact("。".join(reasons)) or "缺少完整的探测或验证结果"
+        raise PreparationIncomplete(f"{label}未完成。{detail}")
 
     def receipt(self, kind: str, url: str, result: dict[str, Any], stage: str) -> str:
         self.check()
@@ -163,6 +221,10 @@ class Preparation:
             "facts": facts,
             "error": result.get("error", ""),
         }
+        if stage in {"mapping", "authoring"} and urlsplit(url).hostname == urlsplit(self.entry_url).hostname:
+            barrier = _access_barrier(url, result)
+            if barrier:
+                record["access_barrier"] = barrier
         self.receipts.append(record)
         self.raw[rid] = result
         self.persist()

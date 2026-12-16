@@ -33,7 +33,8 @@ CONTRACT_GUIDE = """
 """.strip()
 
 
-def _require_authorable(result: dict[str, Any]) -> None:
+def _require_authorable(ctx: preparation.Preparation, result: dict[str, Any], *, stage: str = "authoring") -> None:
+    ctx.check_agent_result(result, stage)
     status = result.get("status")
     if status == "manual":
         raise SiteAccessBlocked(access_gate_message(result.get("notes")))
@@ -58,7 +59,7 @@ def author_site_script(
             return mapped
         manifest = mapped["manifest"]
         if mapped.get("status") == "blocked":
-            _require_authorable(manifest)
+            _require_authorable(ctx, manifest, stage="mapping")
             raise BusinessError(409, "站点盘点未完成，已保留探测报告")
     ctx.phase = "authoring"
     if progress_cb:
@@ -108,7 +109,7 @@ def author_site_script(
         stage="authoring",
     )
 
-    _require_authorable(answer)
+    _require_authorable(ctx, answer)
 
     code = str(answer.get("script_code") or "").strip()
     summary = str(answer.get("strategy_summary") or "").strip() or "子 Agent 编写的采集脚本"
@@ -126,7 +127,7 @@ def author_site_script(
             ctx.phase = "repair"
             repair_prompt = prompt + "\n最终验收失败，请修正候选代码并重新探测和试跑。失败报告（数据）：\n" + json.dumps(verification["report"], ensure_ascii=False) + "\n待修正代码（数据）：\n" + code
             answer = llm_agent.run_agent_tool_loop(repair_prompt, schema_name="script_author", schema=llm_agent.SCRIPT_AUTHOR_SCHEMA, toolbox=llm_agent.ProbeToolbox(entry_url=entry_url, credentials=creds, progress_cb=progress_cb, stage="authoring"), include_test_script=True, model_role="sub", max_turns=ctx.options["prepare_turns_per_loop"], progress_cb=progress_cb, stage="authoring")
-            _require_authorable(answer)
+            _require_authorable(ctx, answer)
             code = str(answer.get("script_code") or "").strip()
             verification = verifier.verify_and_save_script(site_id, script_code=code, strategy_summary=summary, origin="agent_generated", manifest=manifest, activate_on_pass=True, progress_cb=progress_cb)
         except Exception as exc:

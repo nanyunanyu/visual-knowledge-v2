@@ -37,11 +37,15 @@ EVIDENCE_GUIDE = """
 - 列表需进入详情取原图时，分别探测列表和详情，用 detail_css/detail_path 建立对应关系。
 - HTTP 优先；空壳、延迟加载或交互分页才升级浏览器。浏览器 actions 可连续最多5步 click/scroll/wait。
 - 编写时必须实际调用 test_collector_script 试跑最终提交的代码，且至少有一张有效样图。遇到限制返回缺项，不得谎报全站无图片或登录受阻。
+- 探测结果的 probes_remaining 是当前阶段还能探测的次数，盘点和编写共享总额度。优先补查缺项，复用已有凭据。
+- 探测额度耗尽、覆盖不足或验证未完成时返回 status=incomplete，在 notes 列出缺项。仅在实际遇到登录墙、验证码、付费或拒绝访问时返回 manual，evidence_ids 必须引用对应探测凭据。
 """
 
 
+PREPARATION_STATUS = {"type": "string", "enum": ["ready", "manual", "no_images", "incomplete"]}
+
 SITE_MANIFEST_SCHEMA = object_schema(
-    status={"type": "string", "enum": ["ready", "manual", "no_images"]},
+    status=PREPARATION_STATUS,
     evidence_ids={"type": "array", "items": {"type": "string"}},
     site_kind={"type": "string", "enum": ["html_gallery", "spa_json", "mediawiki_api", "rest_api", "sitemap", "mixed", "unknown"]},
     estimated_total={"type": "integer"},
@@ -77,7 +81,7 @@ SITE_MANIFEST_SCHEMA = object_schema(
 
 SCRIPT_AUTHOR_SCHEMA = object_schema(
     evidence_ids={"type": "array", "items": {"type": "string"}},
-    status={"type": "string", "enum": ["ready", "manual", "no_images"]},
+    status=PREPARATION_STATUS,
     strategy_summary={"type": "string"},
     script_code={"type": "string"},
     media_hosts={"type": "array", "items": {"type": "string"}},
@@ -231,6 +235,9 @@ class ProbeToolbox:
                 result["evidence_id"] = self.ctx.receipt(name, url, result, self.stage)
                 maximum = self.ctx.options["prepare_mapping_probe_limit" if self.stage == "mapping" else "prepare_author_probe_limit"]
                 self.allowance = min(self.allowance, maximum)
+                result["probes_remaining"] = min(
+                    self.ctx.remaining_probes(self.stage), self.allowance - self.probe_calls
+                ) if self.no_progress < 3 else 0
             return result
 
         if name == "test_collector_script":
@@ -301,6 +308,7 @@ def run_agent_tool_loop(
     if not ctx:
         raise BusinessError(409, "Pi harness 需要受预算管理的准备任务")
     effective_stage = stage or toolbox.stage
+    ctx.probe_limit_hit = False
     key = f"{effective_stage}:{schema_name}"
     client = ctx.pi_clients.get(key)
     if client is None:

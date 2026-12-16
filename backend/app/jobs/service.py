@@ -12,7 +12,7 @@ from sqlalchemy import delete, func, select, update
 from .. import config
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob, Job, JobOutbox, Site, SiteScope, PreparationReport
-from ..errors import BusinessError, SiteAccessBlocked
+from ..errors import BusinessError, PreparationIncomplete, SiteAccessBlocked
 from ..alerts.email import dispatch_email_events
 from ..alerts.service import evaluate_alerts
 from ..usage_reports.service import enqueue_due_report
@@ -94,7 +94,10 @@ def execute(job_id: str, *, heartbeat: bool = True) -> None:
         raw = str(exc.detail) if isinstance(exc, BusinessError) else f"{type(exc).__name__}: {exc}"
         msg = config.redact_secrets(raw)[:1000]
         logger.warning("Job %s failed (%s): %s", job_id, type(exc).__name__, msg)
-        _reconcile(job, msg, error_code=code, access_blocked=isinstance(exc, SiteAccessBlocked))
+        _reconcile(
+            job, msg, error_code=code, access_blocked=isinstance(exc, SiteAccessBlocked),
+            preparation_incomplete=isinstance(exc, PreparationIncomplete),
+        )
     finally:
         repository.current_attempt.reset(token)
         stop.set()
@@ -105,6 +108,7 @@ def execute(job_id: str, *, heartbeat: bool = True) -> None:
 def _reconcile(
     job: dict[str, Any], message: str, *, expired: bool = False,
     error_code: int | None = None, access_blocked: bool = False,
+    preparation_incomplete: bool = False,
 ) -> None:
     kind = job["kind"]
     job_id = job["id"]
@@ -166,7 +170,7 @@ def _reconcile(
                         sc.status = "partial" if sc.cursor else "failed"
                         sc.last_error = message[:1000]
                         sc.updated_at = now
-                if site and kind == "site_collect":
+                if site and kind == "site_collect" and not preparation_incomplete:
                     recent_runs = db.execute(
                         select(CollectionRun.status, CollectionRun.adapter_id)
                         .where(CollectionRun.site_id == site.id)

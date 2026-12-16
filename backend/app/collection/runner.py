@@ -17,7 +17,7 @@ from .. import config, constants, jobs
 from ..assets import quality as img_quality
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import CollectionRun, CollectionRunEvent, Job, Site, SiteAdapter, SiteScope, SiteScopePage, SiteSeenItem
-from ..errors import BusinessError
+from ..errors import BusinessError, SiteAccessBlocked
 from ..sites import access, service as site_service, url_utils
 from . import ingest, mapper, sandbox_client, script_author, verifier
 
@@ -808,7 +808,6 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
 
         run.status = "running"
         run.started_at = utcnow()
-        site.collection_status = "collecting"
         site.exhaustion_reason = ""
         site.last_error = ""
         site_id = site.id
@@ -851,6 +850,7 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
         adapter = db.get(SiteAdapter, adapter_id)
         if not site or not adapter or not adapter.enabled:
             raise BusinessError(409, "采集脚本不可用或已停用")
+        site.collection_status = "collecting"
         run = db.get(CollectionRun, run_id)
         if run:
             run.adapter_id = adapter.id

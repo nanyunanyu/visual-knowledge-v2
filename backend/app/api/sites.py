@@ -151,7 +151,7 @@ def bulk_action(payload: service.SiteBulkActionInput):
                 results["skipped"].append({"site_id": sid, "reason": getattr(exc, "detail", str(exc))})
         elif payload.action == "queue_map_and_author":
             try:
-                res = runner.queue_site_authoring(sid)
+                res = runner.queue_site_authoring(sid, allow_access_retry=False)
                 results["queued"].append(res)
             except Exception as exc:
                 results["skipped"].append({"site_id": sid, "reason": getattr(exc, "detail", str(exc))})

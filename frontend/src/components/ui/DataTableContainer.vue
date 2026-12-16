@@ -32,6 +32,7 @@ const emit = defineEmits<{
 }>();
 
 const scrollContainer = ref<HTMLDivElement | null>(null);
+defineExpose({ scrollContainer });
 
 function rememberScroll() {
   if (!props.scrollKey || props.loading || !scrollContainer.value) return;

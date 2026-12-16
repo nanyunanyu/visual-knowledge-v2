@@ -8,3 +8,10 @@ class BusinessError(Exception):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+
+
+class SiteAccessBlocked(BusinessError):
+    """A site needs operator action before automated access can continue."""
+
+    def __init__(self, detail: str):
+        super().__init__(409, detail)

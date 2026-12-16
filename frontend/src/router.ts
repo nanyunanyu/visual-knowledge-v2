@@ -1,6 +1,5 @@
 import { createRouter, createWebHistory } from "vue-router";
 import DashboardView from "./views/DashboardView.vue";
-import SitesView from "./views/SitesView.vue";
 import SiteDetailView from "./views/SiteDetailView.vue";
 import DiscoveryView from "./views/DiscoveryView.vue";
 import ReviewView from "./views/ReviewView.vue";
@@ -17,7 +16,7 @@ export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: "/", component: DashboardView, meta: { title: "生产总览" } },
-    { path: "/sites", component: SitesView, meta: { title: "站点与脚本中心" } },
+    { path: "/sites", name: "sites", component: () => import("./views/SitesView.vue"), meta: { title: "站点与脚本中心" } },
     { path: "/sites/:id", component: SiteDetailView, meta: { title: "站点详情" } },
     { path: "/discovery", component: DiscoveryView, meta: { title: "探索与导入" } },
     { path: "/review", component: ReviewView, meta: { title: "图文加工与审核" } },

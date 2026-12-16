@@ -13,6 +13,7 @@ from ..collection import sandbox_client
 from ..db import db_session
 from ..db.models import Asset, AssetAnnotation, CollectionRun, ModelUsage, Site
 from ..discovery import service as discovery_svc
+from ..sites.access import effective_collection_status
 from ..billing.settings import billing_settings
 from ..billing.statistics import summarize_usage
 
@@ -43,8 +44,9 @@ def dashboard() -> dict[str, Any]:
     with db_session() as db:
         total_assets = db.scalar(select(func.count(Asset.id))) or 0
         total_sites = db.scalar(select(func.count(Site.id)).where(Site.deleted_at.is_(None))) or 0
+        status = effective_collection_status()
         site_statuses = dict(
-            db.execute(select(Site.collection_status, func.count()).where(Site.deleted_at.is_(None)).group_by(Site.collection_status)).all()
+            db.execute(select(status, func.count()).where(Site.deleted_at.is_(None)).group_by(status)).all()
         )
         review_statuses = dict(
             db.execute(select(AssetAnnotation.review_status, func.count()).group_by(AssetAnnotation.review_status)).all()

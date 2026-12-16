@@ -12,7 +12,7 @@ from sqlalchemy import delete, func, select, update
 from .. import config
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import AiBatchJob, AssetAnnotation, CollectionRun, DiscoveryJob, Job, JobOutbox, Site, SiteScope, PreparationReport
-from ..errors import BusinessError
+from ..errors import BusinessError, SiteAccessBlocked
 from ..alerts.email import dispatch_email_events
 from ..alerts.service import evaluate_alerts
 from ..usage_reports.service import enqueue_due_report
@@ -94,7 +94,7 @@ def execute(job_id: str, *, heartbeat: bool = True) -> None:
         raw = str(exc.detail) if isinstance(exc, BusinessError) else f"{type(exc).__name__}: {exc}"
         msg = config.redact_secrets(raw)[:1000]
         logger.warning("Job %s failed (%s): %s", job_id, type(exc).__name__, msg)
-        _reconcile(job, msg, error_code=code)
+        _reconcile(job, msg, error_code=code, access_blocked=isinstance(exc, SiteAccessBlocked))
     finally:
         repository.current_attempt.reset(token)
         stop.set()
@@ -102,7 +102,10 @@ def execute(job_id: str, *, heartbeat: bool = True) -> None:
             thread.join(timeout=1)
 
 
-def _reconcile(job: dict[str, Any], message: str, *, expired: bool = False, error_code: int | None = None) -> None:
+def _reconcile(
+    job: dict[str, Any], message: str, *, expired: bool = False,
+    error_code: int | None = None, access_blocked: bool = False,
+) -> None:
     kind = job["kind"]
     job_id = job["id"]
     with db_session() as db:
@@ -156,6 +159,8 @@ def _reconcile(job: dict[str, Any], message: str, *, expired: bool = False, erro
                     db.flush()
             if job.get("site_id") and kind in {"site_map", "site_author", "site_verify", "site_collect"}:
                 site = db.get(Site, job["site_id"])
+                if site and access_blocked:
+                    site.access_block_reason = message
                 if kind == "site_collect":
                     for sc in db.scalars(select(SiteScope).where(SiteScope.site_id == job["site_id"], SiteScope.status == "collecting")).all():
                         sc.status = "partial" if sc.cursor else "failed"

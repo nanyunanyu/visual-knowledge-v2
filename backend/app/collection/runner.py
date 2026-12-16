@@ -16,9 +16,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from .. import config, constants, jobs
 from ..assets import quality as img_quality
 from ..db import advisory_lock, db_session, utcnow
-from ..db.models import CollectionRun, CollectionRunEvent, Site, SiteAdapter, SiteScope, SiteScopePage, SiteSeenItem
+from ..db.models import CollectionRun, CollectionRunEvent, Job, Site, SiteAdapter, SiteScope, SiteScopePage, SiteSeenItem
 from ..errors import BusinessError
-from ..sites import service as site_service, url_utils
+from ..sites import access, service as site_service, url_utils
 from . import ingest, mapper, sandbox_client, script_author, verifier
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,56 @@ class CollectSiteInput(BaseModel):
     target_images: int = Field(default=0, ge=0, le=1_000_000)
     max_pages: int = Field(default=0, ge=0, le=2000)
     scope_ids: list[str] = Field(default_factory=list)
+
+
+class ResumePartialFilters(BaseModel):
+    q: str = ""
+    category: str = ""
+    needs_coverage_check: bool | None = None
+
+
+def _resumable_site_ids(filters: ResumePartialFilters):
+    active_statuses = ("queued", "running")
+    enabled_adapter = select(SiteAdapter.id).where(
+        SiteAdapter.id == Site.active_adapter_id, SiteAdapter.enabled.is_(True),
+    ).exists()
+    active_job = select(Job.id).where(
+        Job.site_id == Site.id, Job.kind.in_(site_service.SITE_JOB_KINDS), Job.status.in_(active_statuses),
+    ).exists()
+    active_run = select(CollectionRun.id).where(
+        CollectionRun.site_id == Site.id, CollectionRun.status.in_(active_statuses),
+    ).exists()
+    return select(Site.id).where(
+        *site_service.site_filter_conditions(
+            q=filters.q, category=filters.category, needs_coverage_check=filters.needs_coverage_check,
+        ),
+        Site.collection_status == "partial",
+        access.automated_access_allowed(),
+        enabled_adapter,
+        ~active_job,
+        ~active_run,
+    )
+
+
+def preview_partial_sites(filters: ResumePartialFilters) -> list[str]:
+    with db_session() as db:
+        return list(db.scalars(_resumable_site_ids(filters).order_by(Site.id)))
+
+
+def resume_partial_sites(filters: ResumePartialFilters, site_ids: list[str]) -> dict[str, Any]:
+    runs = []
+    skipped = []
+    for site_id in dict.fromkeys(site_ids):
+        try:
+            runs.append(queue_site_collection(site_id, trigger_kind="resume", partial_filters=filters))
+        except BusinessError as exc:
+            skipped.append({"site_id": site_id, "reason": exc.detail})
+        except jobs.JobConflict as exc:
+            skipped.append({"site_id": site_id, "reason": str(exc)})
+        except Exception:
+            logger.exception("Failed to queue partial site %s", site_id)
+            skipped.append({"site_id": site_id, "reason": "入队失败，请重试"})
+    return {"queued": len(runs), "runs": runs, "skipped": skipped}
 
 
 def _log_run_event(run_id: str, stage: str, status: str, detail: str = "", *, scope_id: str | None = None) -> None:
@@ -74,16 +124,22 @@ def queue_site_mapping(site_id: str) -> dict[str, Any]:
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
             raise BusinessError(404, "站点不存在")
+        if site.access_policy == "manual":
+            raise BusinessError(409, access.MANUAL_ACCESS_REASON)
         job_id = jobs.submit(db, "site_map", scope=f"site:{site_id}", site_id=site_id)
         return {"site_id": site_id, "job_id": job_id, "status": "queued"}
 
 
-def queue_site_authoring(site_id: str) -> dict[str, Any]:
+def queue_site_authoring(site_id: str, *, allow_access_retry: bool = True) -> dict[str, Any]:
     with db_session() as db:
         advisory_lock(db, f"site:{site_id}")
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
             raise BusinessError(404, "站点不存在")
+        if site.access_policy == "manual":
+            raise BusinessError(409, access.MANUAL_ACCESS_REASON)
+        if site.access_block_reason and not allow_access_retry:
+            raise SiteAccessBlocked(site.access_block_reason)
         job_id = jobs.submit(db, "site_author", scope=f"site:{site_id}", site_id=site_id)
         return {"site_id": site_id, "job_id": job_id, "status": "queued"}
 
@@ -95,14 +151,19 @@ def queue_site_collection(
     target_images: int = 0,
     max_pages: int = 0,
     scope_ids: list[str] | None = None,
+    partial_filters: ResumePartialFilters | None = None,
 ) -> dict[str, Any]:
     with db_session() as db:
         advisory_lock(db, f"site:{site_id}")
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
             raise BusinessError(404, "站点不存在")
+        if partial_filters is not None and db.scalar(_resumable_site_ids(partial_filters).where(Site.id == site_id)) is None:
+            raise BusinessError(409, "站点已不符合当前筛选或续采条件")
         if site.access_policy == "manual":
             raise BusinessError(409, "站点已设为仅人工接入")
+        if site.access_block_reason and trigger_kind not in ("manual", "manual_retry"):
+            raise SiteAccessBlocked(site.access_block_reason)
         if site.active_adapter_id:
             adapter = db.get(SiteAdapter, site.active_adapter_id)
             if adapter and not adapter.enabled:
@@ -191,7 +252,7 @@ def enqueue_due_scheduled_site() -> str | None:
             .where(
                 Site.deleted_at.is_(None),
                 Site.schedule_enabled.is_(True),
-                Site.access_policy != "manual",
+                access.automated_access_allowed(),
                 Site.collection_status.in_(("script_ready", "partial", "exhausted")),
                 Site.active_adapter_id.is_not(None),
                 (Site.next_run_at.is_(None) | (Site.next_run_at <= now)),
@@ -370,6 +431,7 @@ def _run_scope_collection(
     scope_exhausted = False
     hit_target = False
     hit_gate = ""
+    access_gate = False
     consecutive_all_denied = 0
 
     entered_loop = False
@@ -427,7 +489,9 @@ def _run_scope_collection(
             done = run_res.get("done") or {}
 
             if gates:
-                gate = gates[0]
+                operator_gate = next((gate for gate in gates if gate.get("reason") in ("login", "captcha", "paywall")), None)
+                gate = operator_gate or gates[0]
+                access_gate = operator_gate is not None
                 hit_gate = f"{gate.get('reason') or 'gate'}: {gate.get('message') or '访问受阻'}"
                 break
 
@@ -727,6 +791,7 @@ def _run_scope_collection(
         "exhausted": scope_exhausted,
         "hit_target": hit_target,
         "hit_gate": hit_gate,
+        "access_gate": access_gate,
     }
 
 
@@ -849,6 +914,7 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
     pages_used = 0
     total_ingested = 0
     hit_gate = ""
+    access_gate = False
     hit_target = False
 
     _log_run_event(run_id, "collect", "running", f"开始执行 {len(scopes_snap)} 个采集域（脚本 v{adapter_snap['version']}）")
@@ -877,6 +943,7 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
             break
         if res["hit_gate"]:
             hit_gate = res["hit_gate"]
+            access_gate = res["access_gate"]
             break
 
     # Compute final site coverage & exhaustion status cleanly across ALL scopes of the site
@@ -912,6 +979,10 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
             reason = "仍有未完成或待重试的采集域"
 
         site.collection_status = final_site_status
+        if access_gate:
+            site.access_block_reason = config.redact_secrets(hit_gate)[:1000]
+        elif not hit_gate and (all_exhausted or (pages_used > 0 and not scope_ids)):
+            site.access_block_reason = ""
         site.exhaustion_reason = reason
         site.needs_coverage_check = final_site_status == "suspect_incomplete"
         site.last_run_at = utcnow()
@@ -937,7 +1008,8 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
                 f"去重跳过 {run.items_deduped} 张，质检淘汰 {run.items_filtered_quality} 张；结论：{reason}"
             )
         _log_run_event(run_id, "complete", run_status, run.summary if run else reason)
-        return {"run_id": run_id, "site_status": final_site_status, "run_status": run_status, "reason": reason}
+        effective_status = "blocked" if access.access_block_reason(site) else final_site_status
+        return {"run_id": run_id, "site_status": effective_status, "run_status": run_status, "reason": reason}
 
 
 def _job_progress_reporter(

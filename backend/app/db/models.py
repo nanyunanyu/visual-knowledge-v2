@@ -59,6 +59,7 @@ class Site(Base):
     priority: Mapped[str] = mapped_column(Text, default="", nullable=False)
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
     access_policy: Mapped[str] = mapped_column(Text, default="auto", nullable=False)
+    access_block_reason: Mapped[str] = mapped_column(Text, default="", server_default=text("''"), nullable=False)
     extra_hosts: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"), nullable=False)
     collection_status: Mapped[str] = mapped_column(Text, default="discovered", nullable=False)
     exhaustion_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)

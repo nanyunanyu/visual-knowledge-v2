@@ -859,6 +859,7 @@ def verify_and_save_script(
             apply_manifest(db, site, ad.manifest_json or {})
             site.active_adapter_id = ad.id
             site.collection_status = "script_ready"
+            site.access_block_reason = ""
             site.last_error = ""
             site.exhaustion_reason = ""
             site.needs_coverage_check = False

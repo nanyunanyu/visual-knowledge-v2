@@ -10,8 +10,9 @@ from sqlalchemy import select
 from .. import config, jobs, prompts
 from ..db import db_session, utcnow
 from ..db.models import Site, SiteAdapter, SiteScope
-from ..errors import BusinessError
+from ..errors import BusinessError, SiteAccessBlocked
 from ..llm import agent as llm_agent
+from ..sites.access import access_gate_message
 from . import sandbox_client, verifier, mapper, preparation
 
 CONTRACT_GUIDE = """
@@ -32,6 +33,15 @@ CONTRACT_GUIDE = """
 """.strip()
 
 
+def _require_authorable(result: dict[str, Any]) -> None:
+    status = result.get("status")
+    if status == "manual":
+        raise SiteAccessBlocked(access_gate_message(result.get("notes")))
+    if status == "no_images":
+        notes = str(result.get("notes") or "").strip()
+        raise BusinessError(409, f"站点未发现可用 JPEG/PNG 图像：{notes or '无可用图片'}")
+
+
 @preparation.prepared
 def author_site_script(
     site_id: str,
@@ -46,9 +56,10 @@ def author_site_script(
         mapped = mapper.map_site(site_id, progress_cb=progress_cb)
         if mapped.get("merged_into"):
             return mapped
-        if mapped.get("status") == "blocked":
-            raise BusinessError(409, "站点存在实际访问门禁，已保留探测报告")
         manifest = mapped["manifest"]
+        if mapped.get("status") == "blocked":
+            _require_authorable(manifest)
+            raise BusinessError(409, "站点盘点未完成，已保留探测报告")
     ctx.phase = "authoring"
     if progress_cb:
         progress_cb("prepare", "正在准备站点盘点上下文与凭据...", 0, ctx.options["prepare_turns_per_loop"], None)
@@ -97,12 +108,7 @@ def author_site_script(
         stage="authoring",
     )
 
-    status = answer.get("status")
-    notes = str(answer.get("notes") or "").strip()
-    if status == "manual":
-        raise BusinessError(409, f"站点需要登录或人工接入：{notes or '访问受限'}")
-    if status == "no_images":
-        raise BusinessError(409, f"站点未发现可用 JPEG/PNG 图像：{notes or '无可用图片'}")
+    _require_authorable(answer)
 
     code = str(answer.get("script_code") or "").strip()
     summary = str(answer.get("strategy_summary") or "").strip() or "子 Agent 编写的采集脚本"
@@ -120,10 +126,11 @@ def author_site_script(
             ctx.phase = "repair"
             repair_prompt = prompt + "\n最终验收失败，请修正候选代码并重新探测和试跑。失败报告（数据）：\n" + json.dumps(verification["report"], ensure_ascii=False) + "\n待修正代码（数据）：\n" + code
             answer = llm_agent.run_agent_tool_loop(repair_prompt, schema_name="script_author", schema=llm_agent.SCRIPT_AUTHOR_SCHEMA, toolbox=llm_agent.ProbeToolbox(entry_url=entry_url, credentials=creds, progress_cb=progress_cb, stage="authoring"), include_test_script=True, model_role="sub", max_turns=ctx.options["prepare_turns_per_loop"], progress_cb=progress_cb, stage="authoring")
+            _require_authorable(answer)
             code = str(answer.get("script_code") or "").strip()
             verification = verifier.verify_and_save_script(site_id, script_code=code, strategy_summary=summary, origin="agent_generated", manifest=manifest, activate_on_pass=True, progress_cb=progress_cb)
         except Exception as exc:
-            if isinstance(exc, jobs.LeaseLost):
+            if isinstance(exc, (jobs.LeaseLost, SiteAccessBlocked)):
                 raise
             verification["stop_reason"] = f"候选已保留，修正停止：{getattr(exc, 'detail', exc)}"
             break

@@ -10,7 +10,7 @@ from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Site, SiteAlias
 from ..errors import BusinessError
 from ..llm import agent as llm_agent
-from ..sites import url_utils
+from ..sites import access, url_utils
 from . import sandbox_client, preparation
 
 
@@ -140,14 +140,26 @@ def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) ->
     manifest["entry_url"] = entry_url
     ctx.manifest = manifest
     ctx.persist()
+    if manifest.get("status") == "manual":
+        reason = config.redact_secrets(access.access_gate_message(manifest.get("notes")))[:1000]
+        with db_session() as db:
+            advisory_lock(db, f"site:{site_id}")
+            jobs.verify_lease(db)
+            site = db.get(Site, site_id)
+            if site and site.deleted_at is None:
+                site.access_block_reason = reason
+                site.updated_at = utcnow()
+        return {"site_id": site_id, "status": "blocked", "manifest": manifest, "stop_reason": reason}
     if manifest.get("status") != "ready":
         return {"site_id": site_id, "status": "blocked", "manifest": manifest}
     if progress_cb:
         progress_cb("saving", "已保存候选盘点，栏目将在验收激活后合并", None, None, None)
     with db_session() as db:
+        advisory_lock(db, f"site:{site_id}")
         jobs.verify_lease(db)
         site = db.get(Site, site_id)
         if site and not site.active_adapter_id and site.collection_status == "discovered":
             site.collection_status = "mapped"
+            site.access_block_reason = ""
             site.updated_at = utcnow()
     return {"site_id": site_id, "status": "mapped", "manifest": manifest}

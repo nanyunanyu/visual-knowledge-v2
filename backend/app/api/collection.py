@@ -1,7 +1,8 @@
 """Collection runs and background job status routes."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
+from pydantic import Field
 from sqlalchemy import select
 
 from .. import jobs
@@ -11,6 +12,10 @@ from ..db.models import CollectionRun, CollectionRunEvent, Site
 from ..errors import BusinessError
 
 router = APIRouter(prefix="/api/v1")
+
+
+class ResumePartialInput(runner.ResumePartialFilters):
+    site_ids: list[str] = Field(min_length=1)
 
 
 @router.post("/sites/{site_id}/map", status_code=202)
@@ -35,25 +40,17 @@ def collect_site(site_id: str, payload: runner.CollectSiteInput | None = None):
     )
 
 
+@router.get("/sites/resume-partial/preview")
+def preview_resume_partial(filters: runner.ResumePartialFilters = Depends()):
+    site_ids = runner.preview_partial_sites(filters)
+    return {"site_ids": site_ids, "count": len(site_ids)}
+
+
 @router.post("/sites/resume-partial", status_code=202)
-def resume_all_partial():
-    queued = []
-    with db_session() as db:
-        rows = db.scalars(
-            select(Site).where(
-                Site.deleted_at.is_(None),
-                Site.access_policy != "manual",
-                Site.collection_status.in_(("partial", "script_ready")),
-                Site.active_adapter_id.is_not(None),
-            )
-        ).all()
-        ids = [r.id for r in rows]
-    for sid in ids:
-        try:
-            queued.append(runner.queue_site_collection(sid, trigger_kind="resume"))
-        except Exception:
-            pass
-    return {"queued": len(queued), "runs": queued}
+def resume_all_partial(payload: ResumePartialInput | None = None):
+    filters = payload if payload is not None else runner.ResumePartialFilters()
+    site_ids = payload.site_ids if payload is not None else runner.preview_partial_sites(filters)
+    return runner.resume_partial_sites(filters, site_ids)
 
 
 @router.get("/runs")

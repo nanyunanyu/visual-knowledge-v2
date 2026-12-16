@@ -7,7 +7,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import ColumnElement, delete, func, or_, select
 
 from .. import config, constants
 from ..db import advisory_lock, db_session, utcnow
@@ -22,7 +22,7 @@ from ..db.models import (
     SiteScopePage,
 )
 from ..errors import BusinessError
-from . import url_utils
+from . import access, url_utils
 
 SITE_JOB_KINDS = ("site_map", "site_author", "site_verify", "site_collect")
 PREP_JOB_KINDS = ("site_map", "site_author", "site_verify")
@@ -105,6 +105,7 @@ class SiteBulkActionInput(BaseModel):
 
 
 def _site_dict(site: Site) -> dict[str, Any]:
+    access_reason = access.access_block_reason(site)
     return {
         "id": site.id,
         "slug": site.slug,
@@ -122,8 +123,9 @@ def _site_dict(site: Site) -> dict[str, Any]:
         "priority": site.priority,
         "notes": site.notes,
         "access_policy": site.access_policy,
+        "access_block_reason": access_reason,
         "extra_hosts": site.extra_hosts,
-        "collection_status": site.collection_status,
+        "collection_status": "blocked" if access_reason else site.collection_status,
         "exhaustion_reason": site.exhaustion_reason,
         "auto_process_ai": site.auto_process_ai,
         "schedule_enabled": site.schedule_enabled,
@@ -291,6 +293,39 @@ def create_site(payload: SiteCreateInput) -> dict[str, Any]:
         return _site_dict(site)
 
 
+def site_filter_conditions(
+    *,
+    q: str = "",
+    category: str = "",
+    discipline: str = "",
+    needs_coverage_check: bool | None = None,
+    has_adapter: bool | None = None,
+) -> list[ColumnElement[bool]]:
+    conditions = [Site.deleted_at.is_(None)]
+    if category:
+        conditions.append(Site.category == category)
+    if discipline:
+        conditions.append(or_(Site.target_subject == discipline, Site.disciplines.contains([discipline])))
+    if needs_coverage_check is not None:
+        conditions.append(Site.needs_coverage_check.is_(needs_coverage_check))
+    if has_adapter is not None:
+        conditions.append(Site.active_adapter_id.is_not(None) if has_adapter else Site.active_adapter_id.is_(None))
+    if q.strip():
+        pat = f"%{q.strip()}%"
+        alias_site_ids = select(SiteAlias.site_id).where(SiteAlias.normalized_url.ilike(pat))
+        conditions.append(
+            or_(
+                Site.name.ilike(pat),
+                Site.slug.ilike(pat),
+                Site.entry_url.ilike(pat),
+                Site.canonical_url.ilike(pat),
+                Site.image_types.ilike(pat),
+                Site.id.in_(alias_site_ids),
+            )
+        )
+    return conditions
+
+
 def list_sites(
     *,
     q: str = "",
@@ -304,43 +339,27 @@ def list_sites(
 ) -> dict[str, Any]:
     limit = min(max(limit, 1), 200)
     offset = max(offset, 0)
-    stmt = select(Site).where(Site.deleted_at.is_(None))
-    if category:
-        stmt = stmt.where(Site.category == category)
-    if discipline:
-        stmt = stmt.where(or_(Site.target_subject == discipline, Site.disciplines.contains([discipline])))
+    conditions = site_filter_conditions(
+        q=q, category=category, discipline=discipline,
+        needs_coverage_check=needs_coverage_check, has_adapter=has_adapter,
+    )
+    collection_status = access.effective_collection_status()
+    stmt = select(Site).where(*conditions)
     if status:
-        stmt = stmt.where(Site.collection_status == status)
-    if needs_coverage_check is not None:
-        stmt = stmt.where(Site.needs_coverage_check.is_(needs_coverage_check))
-    if has_adapter is True:
-        stmt = stmt.where(Site.active_adapter_id.is_not(None))
-    elif has_adapter is False:
-        stmt = stmt.where(Site.active_adapter_id.is_(None))
-    if q.strip():
-        pat = f"%{q.strip()}%"
-        alias_site_ids = select(SiteAlias.site_id).where(SiteAlias.normalized_url.ilike(pat))
-        stmt = stmt.where(
-            or_(
-                Site.name.ilike(pat),
-                Site.slug.ilike(pat),
-                Site.entry_url.ilike(pat),
-                Site.canonical_url.ilike(pat),
-                Site.image_types.ilike(pat),
-                Site.id.in_(alias_site_ids),
-            )
-        )
+        stmt = stmt.where(collection_status == status)
 
     with db_session() as db:
-        total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-        sites = db.scalars(stmt.order_by(Site.updated_at.desc(), Site.name).limit(limit).offset(offset)).all()
+        sites = db.scalars(stmt.order_by(Site.updated_at.desc(), Site.name, Site.id).limit(limit).offset(offset)).all()
         site_ids = [s.id for s in sites]
         categories = list(
             db.scalars(select(Site.category).where(Site.deleted_at.is_(None), Site.category != "").distinct().order_by(Site.category)).all()
         )
-        status_counts = dict(
-            db.execute(select(Site.collection_status, func.count()).where(Site.deleted_at.is_(None)).group_by(Site.collection_status)).all()
+        count_by_status = select(collection_status, func.count()).group_by(collection_status)
+        status_counts = dict(db.execute(count_by_status.where(Site.deleted_at.is_(None))).all())
+        filter_status_counts = (
+            dict(db.execute(count_by_status.where(*conditions)).all()) if len(conditions) > 1 else status_counts
         )
+        total = filter_status_counts.get(status, 0) if status else sum(filter_status_counts.values())
 
         adapter_map: dict[str, SiteAdapter] = {}
         scope_stats: dict[str, dict[str, int]] = {}
@@ -399,7 +418,10 @@ def list_sites(
             d["latest_prep_job"] = _job_summary(latest_prep_jobs.get(s.id))
             items.append(d)
 
-        return {"items": items, "total": total, "categories": categories, "status_counts": status_counts}
+        return {
+            "items": items, "total": total, "categories": categories,
+            "status_counts": status_counts, "filter_status_counts": filter_status_counts,
+        }
 
 
 def get_site_detail(site_id: str) -> dict[str, Any]:

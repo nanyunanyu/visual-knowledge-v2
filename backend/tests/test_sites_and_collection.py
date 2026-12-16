@@ -9,17 +9,154 @@ from typing import Iterator
 from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
 
 import pytest
+from fastapi.testclient import TestClient
 
 from datetime import timedelta
 from app import jobs
+from app.collection import mapper, sandbox_client, script_author
 from app.collection.runner import enqueue_due_scheduled_site, queue_site_collection
 from app.collection.verifier import verify_and_save_script
 from app.db import db_session, utcnow
 from app.db.models import Asset, CollectionRun, Site, SiteScope, SiteAdapter
+from app.errors import BusinessError
 from app.jobs.service import COLLECT_CIRCUIT_BREAKER_THRESHOLD, COLLECT_FAILURE_BACKOFF_MINUTES
+from app.main import app
 from app.sites import url_utils
-from app.sites.service import ScopeCreateInput, SiteCreateInput, add_scope, create_site
+from app.sites.service import ScopeCreateInput, SiteCreateInput, SitePatchInput, add_scope, create_site, patch_site
 from tests.conftest import make_textured_png
+
+
+def test_access_gate_groups_site_as_blocked_and_preserves_progress(isolated_env: Path, monkeypatch):
+    client = TestClient(app)
+    locked = create_site(SiteCreateInput(name="Login Atlas", entry_url="https://login.example.org/"))
+    ordinary = create_site(SiteCreateInput(name="Slow Atlas", entry_url="https://slow.example.org/"))
+    for site in (locked, ordinary):
+        patch_site(site["id"], SitePatchInput(collection_status="mapped"))
+    monkeypatch.setattr(mapper, "map_site", lambda *args, **kwargs: {"status": "mapped", "manifest": {"status": "ready"}})
+    monkeypatch.setattr(
+        script_author.llm_agent, "run_agent_tool_loop",
+        lambda *args, **kwargs: {"status": "manual", "notes": "需要登录后查看图库"},
+    )
+    author = client.post(f"/api/v1/sites/{locked['id']}/author").json()
+    jobs.execute(author["job_id"], heartbeat=False)
+    assert jobs.get(author["job_id"])["error_code"] == 409
+
+    def time_out(*args, **kwargs):
+        raise BusinessError(408, "准备任务已达到时间预算")
+
+    monkeypatch.setattr(script_author.llm_agent, "run_agent_tool_loop", time_out)
+    author = client.post(f"/api/v1/sites/{ordinary['id']}/author").json()
+    jobs.execute(author["job_id"], heartbeat=False)
+
+    blocked = client.get("/api/v1/sites", params={"status": "blocked"}).json()
+    assert [site["id"] for site in blocked["items"]] == [locked["id"]]
+    assert blocked["filter_status_counts"] == {"blocked": 1, "mapped": 1}
+    assert client.get("/api/v1/dashboard").json()["site_statuses"] == {"blocked": 1, "mapped": 1}
+    detail = client.get(f"/api/v1/sites/{locked['id']}").json()
+    assert detail["collection_status"] == "blocked"
+    assert "需要登录后查看图库" in detail["access_block_reason"]
+    with db_session() as db:
+        assert db.get(Site, locked["id"]).collection_status == "mapped"
+
+    for action in ("queue_collect", "queue_map_and_author"):
+        batch = client.post("/api/v1/sites/bulk", json={"site_ids": [locked["id"]], "action": action}).json()
+        assert batch["queued"] == []
+        assert batch["skipped"][0]["site_id"] == locked["id"]
+
+    patched = patch_site(ordinary["id"], SitePatchInput(access_policy="manual"))
+    assert patched["collection_status"] == "blocked"
+    assert client.post(f"/api/v1/sites/{ordinary['id']}/author").status_code == 409
+    assert patch_site(ordinary["id"], SitePatchInput(access_policy="auto"))["collection_status"] == "mapped"
+
+
+def test_login_gate_pauses_automatic_collection_with_existing_progress(isolated_env: Path, monkeypatch):
+    site = create_site(SiteCreateInput(
+        name="Private Atlas", entry_url="https://private.example.org/", schedule_enabled=True,
+    ))
+    site_id = site["id"]
+    with db_session() as db:
+        db.add(SiteAdapter(id="private-adapter", site_id=site_id, version=1, script_code="stub"))
+        record = db.get(Site, site_id)
+        record.active_adapter_id = "private-adapter"
+        record.ingested_count = 2
+        record.collection_status = "partial"
+        scope = db.query(SiteScope).filter_by(site_id=site_id).one()
+        scope.cursor = "next-page"
+
+    monkeypatch.setattr(
+        sandbox_client, "run_script",
+        lambda *args, **kwargs: {"gates": [{"reason": "login", "message": "需要登录"}]},
+    )
+    run = queue_site_collection(site_id, trigger_kind="manual")
+    jobs.execute(run["job_id"], heartbeat=False)
+    assert jobs.get(run["job_id"])["result"]["site_status"] == "blocked"
+    assert enqueue_due_scheduled_site() is None
+    client = TestClient(app)
+    assert client.get("/api/v1/sites/resume-partial/preview").json()["count"] == 0
+    site = client.get(f"/api/v1/sites/{site_id}").json()
+    assert site["collection_status"] == "blocked"
+    assert site["scopes"][0]["cursor"] == "next-page"
+    assert "需要登录" in site["access_block_reason"]
+
+
+def test_resume_filtered_partial_sites_and_facet_counts(isolated_env: Path):
+    def make_site(key, *, category="Atlas", status="partial", coverage=True, enabled=True, policy="auto"):
+        created = create_site(SiteCreateInput(
+            name=f"Atlas {key}", entry_url=f"https://{key}.example.org/",
+            category=category, access_policy=policy,
+        ))
+        with db_session() as db:
+            site = db.get(Site, created["id"])
+            adapter_id = f"adapter-{key}"
+            db.add(SiteAdapter(id=adapter_id, site_id=site.id, version=1, enabled=enabled))
+            site.active_adapter_id = adapter_id
+            site.collection_status = status
+            site.needs_coverage_check = coverage
+        return created["id"]
+
+    first = make_site("first")
+    second = make_site("second")
+    changed = make_site("changed")
+    ready = make_site("ready", status="script_ready")
+    wrong_category = make_site("wrong-category", category="Other")
+    wrong_coverage = make_site("wrong-coverage", coverage=False)
+    manual = make_site("manual", policy="manual")
+    disabled = make_site("disabled", enabled=False)
+    active = make_site("active")
+    queue_site_collection(active)
+
+    client = TestClient(app)
+    filters = {"q": "Atlas", "category": "Atlas", "needs_coverage_check": True}
+    response = client.get("/api/v1/sites", params={**filters, "status": "partial", "limit": 1})
+    assert response.status_code == 200
+    assert response.json()["total"] == 5
+    assert len(response.json()["items"]) == 1
+    assert response.json()["filter_status_counts"] == {"partial": 5, "blocked": 1, "script_ready": 1}
+    assert response.json()["status_counts"] == {"partial": 7, "blocked": 1, "script_ready": 1}
+
+    preview = client.get("/api/v1/sites/resume-partial/preview", params=filters)
+    assert preview.status_code == 200
+    assert set(preview.json()["site_ids"]) == {first, second, changed}
+    assert preview.json()["count"] == 3
+
+    patch_site(changed, SitePatchInput(category="Other"))
+    added = make_site("added")
+    payload = {
+        **filters,
+        "site_ids": [*preview.json()["site_ids"], first, ready, wrong_category, wrong_coverage, manual, disabled, active],
+    }
+    submitted = client.post("/api/v1/sites/resume-partial", json=payload)
+    assert submitted.status_code == 202
+    assert submitted.json()["queued"] == 2
+    assert {run["site_id"] for run in submitted.json()["runs"]} == {first, second}
+    assert {item["site_id"] for item in submitted.json()["skipped"]} == {
+        changed, ready, wrong_category, wrong_coverage, manual, disabled, active,
+    }
+    assert client.post("/api/v1/sites/resume-partial", json=payload).json()["queued"] == 0
+    assert client.post("/api/v1/sites/resume-partial", json={**filters, "site_ids": []}).status_code == 422
+
+    unfiltered = client.post("/api/v1/sites/resume-partial")
+    assert {run["site_id"] for run in unfiltered.json()["runs"]} == {added, changed, wrong_category, wrong_coverage}
 
 
 @pytest.fixture

@@ -9,9 +9,11 @@ import DataTableContainer from "../components/ui/DataTableContainer.vue";
 import FunnelBar from "../components/ui/FunnelBar.vue";
 import StatusBadge from "../components/ui/StatusBadge.vue";
 import { useClientPagination } from "../composables/usePagination";
+import { useSitesListReturn } from "../composables/useSitesListLocation";
 
 const route = useRoute();
 const router = useRouter();
+const sitesListReturn = useSitesListReturn();
 const siteId = computed(() => String(route.params.id || ""));
 
 const site = ref<Data | null>(null);
@@ -340,9 +342,9 @@ onUnmounted(() => {
   <div v-if="site" class="space-y-5">
     <div class="flex flex-wrap items-start justify-between gap-4">
       <div class="space-y-1">
-        <button type="button" class="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-200" @click="router.push('/sites')">
+        <router-link :to="sitesListReturn" class="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-200">
           <ArrowLeft class="h-3.5 w-3.5" /> 返回站点台账
-        </button>
+        </router-link>
         <div class="flex flex-wrap items-center gap-2.5">
           <h1 class="text-xl font-bold">{{ site.name }}</h1>
           <StatusBadge
@@ -365,7 +367,7 @@ onUnmounted(() => {
         </button>
         <button
           type="button"
-          :disabled="busy || Boolean(activeJob)"
+          :disabled="busy || Boolean(activeJob) || site.access_policy === 'manual'"
           class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
           @click="trigger('map')"
         >
@@ -374,7 +376,7 @@ onUnmounted(() => {
         </button>
         <button
           type="button"
-          :disabled="busy || Boolean(activeJob)"
+          :disabled="busy || Boolean(activeJob) || site.access_policy === 'manual'"
           class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
           @click="trigger('author')"
         >
@@ -384,7 +386,7 @@ onUnmounted(() => {
         </button>
         <button
           type="button"
-          :disabled="busy || Boolean(activeJob)"
+          :disabled="busy || Boolean(activeJob) || site.access_policy === 'manual'"
           class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-sky-500"
           @click="runLimitModal = true"
         >
@@ -462,16 +464,17 @@ onUnmounted(() => {
     </div>
 
     <div
-      v-else-if="prepFailure || site.last_error"
+      v-else-if="site.access_block_reason || prepFailure || site.last_error"
       class="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50/80 px-4 py-3 text-xs text-rose-800 dark:border-rose-900/80 dark:bg-rose-950/40 dark:text-rose-200"
     >
       <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
       <div class="space-y-0.5">
-        <div v-if="prepFailure" class="font-semibold">
+        <div v-if="site.access_block_reason" class="font-semibold">访问受阻</div>
+        <div v-else-if="prepFailure" class="font-semibold">
           最近一次「{{ SITE_JOB_KIND_META[prepFailure.kind]?.label || prepFailure.kind }}」失败（{{ fmtDate(prepFailure.updated_at) }}）
         </div>
         <div v-else class="font-semibold">最近异常</div>
-        <div class="break-all text-rose-700 dark:text-rose-300">{{ prepFailure?.error || site.last_error }}</div>
+        <div class="break-words text-rose-700 dark:text-rose-300">{{ site.access_block_reason || prepFailure?.error || site.last_error }}</div>
       </div>
     </div>
 

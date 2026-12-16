@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import io
 import json
+import ssl
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -17,7 +20,7 @@ from app.errors import BusinessError
 from app.jobs.repository import LeaseLost
 from app.llm import agent as llm_agent
 from app.llm import client as llm_client
-from app.llm import checks
+from app.llm import checks, pi_runner
 from app.vision import service as vision_svc
 
 
@@ -190,6 +193,85 @@ def test_connection_and_stream_parse_failures_are_saved(isolated_env: Path, monk
     assert "模型连接中断" in rows[0].error_detail
     assert rows[1].raw_response == "" and rows[1].response_payload == {}
     assert "可用文本内容" in rows[1].error_detail
+
+
+@pytest.mark.parametrize("outcome,calls_expected", [
+    ("recovers", 2), ("recovers_on_last", 6), ("drops_always", 6),
+    ("drops_after_headers", 1), ("times_out", 1), ("too_little_time", 1),
+])
+def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, outcome, calls_expected):
+    requests = []
+    recovers = outcome.startswith("recovers")
+
+    class DroppedResponse(_FakeHTTPResponse):
+        def read(self):
+            raise ssl.SSLEOFError("body interrupted")
+
+    def open_url(req, timeout):
+        requests.append((req.full_url, timeout))
+        if outcome == "times_out":
+            raise TimeoutError()
+        if outcome == "drops_after_headers":
+            return DroppedResponse(b"")
+        if not recovers or len(requests) < calls_expected:
+            raise URLError(ssl.SSLEOFError("TLS disconnected"))
+        return _FakeHTTPResponse(b'{"output_text":"ready","usage":{"input_tokens":5,"output_tokens":1}}')
+
+    monkeypatch.setattr(llm_client, "_open_url", open_url)
+    target = model_settings.ResolvedModel(
+        model_settings.Connection("pi-test", "Pi test", "https://relay.example/v1", "test-key"), "test-model", "high",
+    )
+    monkeypatch.setattr(model_settings, "resolve", lambda *args, **kwargs: target)
+    session = object.__new__(pi_runner.PiTaskClient)
+    session.model_role = "sub"
+    session.fingerprint = target.fingerprint
+    session.connection = target.connection
+    session.base, session.api_key, session.model = target.connection.base_url, target.connection.api_key, target.upstream_id
+    session.stage, session.session_key, session.schema_name, session.schema = "authoring", "test:authoring", "try", {}
+    session.include_test_script, session.max_turns = False, 1
+    session.preparation_ctx, session.job_attempt = None, None
+    if outcome == "too_little_time":
+        session.preparation_ctx = SimpleNamespace(
+            phase="authoring", job_id="", remaining=lambda **kwargs: 1.1,
+            check=lambda **kwargs: None, consume=lambda *args, **kwargs: None,
+        )
+    session.toolbox = SimpleNamespace(definitions=lambda **kwargs: [], _emit=lambda *args: None)
+    session.model_config = {}
+    session.lock = threading.RLock()
+    session.condition = threading.Condition()
+    session.replies = {}
+    model_replies = []
+    session._send_reply = lambda frame, **reply: model_replies.append(reply)
+
+    def send_run(raw):
+        request_id = json.loads(raw)["id"]
+        session._serve_model({"id": "pi-model", "payload": {"body": {"model": session.model, "input": "hello"}}})
+        session.replies[request_id].put(
+            {"error": "raw transport details should stay hidden"} if "error" in model_replies[-1]
+            else {"result": {"text": '{"ok":true}'}}
+        )
+
+    session.socket = SimpleNamespace(send=send_run)
+    if recovers:
+        assert session.run("hello") == {"ok": True}
+    else:
+        reason = "连接模型服务超时" if outcome == "times_out" else "模型连接中断"
+        with pytest.raises(BusinessError, match=f"Pi Agent 执行失败：{reason}"):
+            session.run("hello")
+    assert len(requests) == calls_expected
+    assert {url for url, _ in requests} == {"https://relay.example/v1/responses"}
+    assert all(later[1] < earlier[1] for earlier, later in zip(requests, requests[1:]))
+    assert session.calls == 1
+    with db_session() as db:
+        rows = db.scalars(select(ModelCallLog).order_by(ModelCallLog.attempt_no)).all()
+        usage_rows = db.scalars(select(ModelUsage).order_by(ModelUsage.id)).all()
+    assert len({row.logical_call_id for row in rows}) == 1
+    assert [row.attempt_no for row in rows] == list(range(1, calls_expected + 1))
+    assert [row.status for row in rows] == ["failed"] * (calls_expected - 1) + [
+        "succeeded" if recovers else "failed",
+    ]
+    assert [row.status for row in usage_rows] == [row.status for row in rows]
+    assert rows[0].http_status == (200 if outcome == "drops_after_headers" else None)
 
 
 def test_http_error_body_is_saved_and_lease_loss_is_recorded_before_no_request(

@@ -25,6 +25,8 @@ from ..usage import begin_model_call, finish_model_call, model_call_chain
 Protocol = Literal["responses", "chat_completions"]
 _ENDPOINT_PREFERENCE: dict[tuple[str, str, bytes], Protocol] = {}
 _ENDPOINT_PREFERENCE_LOCK = threading.Lock()
+_DISCONNECT_RETRIES = 5
+_DISCONNECT_RETRY_DELAY = 0.5
 
 _UNSUPPORTED_RESPONSES_RE = re.compile(
     r"(?:not\s+implemented|unimplemented|does\s+not\s+support\s+responses|unsupported\s+endpoint|unknown\s+endpoint|invalid\s+url|no\s+route|messages\s+is\s+required)",
@@ -91,7 +93,14 @@ def is_transient_error(exc: BaseException) -> bool:
     return isinstance(exc, (URLError, TimeoutError, socket.timeout)) or connection_dropped(exc)
 
 
-def _provider_conn_error(action: str, exc: OSError) -> BusinessError:
+class ProviderTransportError(BusinessError):
+    def __init__(self, action: str, reason: str, *, retryable: bool = False):
+        super().__init__(502, f"{action}失败：{reason}")
+        self.reason = reason
+        self.retryable = retryable
+
+
+def _provider_conn_error(action: str, exc: OSError, *, before_response: bool) -> ProviderTransportError:
     reason = exc.reason if isinstance(exc, URLError) else exc
     if isinstance(reason, ssl.SSLCertVerificationError):
         detail = "TLS 证书验证失败"
@@ -103,7 +112,7 @@ def _provider_conn_error(action: str, exc: OSError) -> BusinessError:
         detail = "模型连接中断"
     else:
         detail = "无法连接模型服务"
-    return BusinessError(502, f"{action}失败：{detail}")
+    return ProviderTransportError(action, detail, retryable=before_response and connection_dropped(reason))
 
 
 def _json_object_text(text: str) -> str:
@@ -278,7 +287,7 @@ def normalized_usage(usage: Any) -> dict[str, int]:
 
 
 @model_call_chain()
-def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] | None = None, *, timeout: int = 120) -> dict[str, Any]:
+def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] | None = None, *, timeout: float = 120) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json, text/event-stream"}
     data = None
     if body is not None:
@@ -314,7 +323,7 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
                 detail = raw[:300] or str(exc)
             raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP {exc.code}）：{detail}", api_key)) from exc
         except OSError as exc:
-            raise _provider_conn_error(action, exc) from exc
+            raise _provider_conn_error(action, exc, before_response=http_status is None) from exc
         if "text/event-stream" in ctype or raw.lstrip().startswith("data:") or "\ndata:" in raw:
             parsed = _response_from_stream(raw, action) if url.endswith("/responses") else _completion_from_stream(raw, action)
         else:
@@ -501,17 +510,16 @@ def _normalize_chat_response(parsed: dict[str, Any]) -> dict[str, Any]:
 
 def _call_chat_completions_with_fallback(
     base: str,
-    api_key: str,
     action: str,
     body: dict[str, Any],
     *,
-    timeout: int,
+    send: Callable[[str, dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
     chat_body = _responses_body_to_chat_body(body)
     url = base + "/chat/completions"
     for _ in range(len(_OPTIONAL_CHAT_STRIP_FIELDS) + 1):
         try:
-            res = provider_request(url, api_key, action, chat_body, timeout=timeout)
+            res = send(url, chat_body)
             return _normalize_chat_response(res)
         except BusinessError as exc:
             code, detail = _extract_http_error_info(exc)
@@ -534,19 +542,39 @@ def responses_request_with_fallback(
     action: str,
     body: dict[str, Any],
     *,
-    timeout: int = 120,
+    timeout: float = 120,
     on_protocol: Callable[[Protocol], None] | None = None,
+    retry_disconnect: bool = False,
 ) -> dict[str, Any]:
     clean_base = base.rstrip("/")
     cache_key = (usage_provider(clean_base), str(body.get("model") or "").strip(), sha256(api_key.encode()).digest())
     with _ENDPOINT_PREFERENCE_LOCK:
         preferred = _ENDPOINT_PREFERENCE.get(cache_key)
 
+    retries_left = _DISCONNECT_RETRIES if retry_disconnect else 0
+    deadline = time.monotonic() + timeout if retry_disconnect else None
+
+    def send(url: str, request_body: dict[str, Any]) -> dict[str, Any]:
+        nonlocal retries_left
+        if deadline is None:
+            return provider_request(url, api_key, action, request_body, timeout=timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderTransportError(action, "连接模型服务超时")
+            try:
+                return provider_request(url, api_key, action, request_body, timeout=remaining)
+            except ProviderTransportError as exc:
+                if not (retries_left and exc.retryable and deadline - time.monotonic() >= 1 + _DISCONNECT_RETRY_DELAY):
+                    raise
+                retries_left -= 1
+                time.sleep(_DISCONNECT_RETRY_DELAY)
+
     if preferred == "chat_completions":
         try:
             if on_protocol:
                 on_protocol("chat_completions")
-            return _call_chat_completions_with_fallback(clean_base, api_key, action, body, timeout=timeout)
+            return _call_chat_completions_with_fallback(clean_base, action, body, send=send)
         except BusinessError as exc:
             code, detail = _extract_http_error_info(exc)
             if not _is_responses_unsupported_error(code, detail):
@@ -557,7 +585,7 @@ def responses_request_with_fallback(
     try:
         if on_protocol:
             on_protocol("responses")
-        res = provider_request(clean_base + "/responses", api_key, action, body, timeout=timeout)
+        res = send(clean_base + "/responses", body)
         with _ENDPOINT_PREFERENCE_LOCK:
             _ENDPOINT_PREFERENCE[cache_key] = "responses"
         return res
@@ -568,7 +596,7 @@ def responses_request_with_fallback(
 
     if on_protocol:
         on_protocol("chat_completions")
-    res = _call_chat_completions_with_fallback(clean_base, api_key, action, body, timeout=timeout)
+    res = _call_chat_completions_with_fallback(clean_base, action, body, send=send)
     with _ENDPOINT_PREFERENCE_LOCK:
         _ENDPOINT_PREFERENCE[cache_key] = "chat_completions"
     return res

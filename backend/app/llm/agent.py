@@ -345,6 +345,25 @@ def run_agent_tool_loop(
     progress_cb: Callable[..., None] | None = None,
     stage: str = "",
 ) -> dict[str, Any]:
+    from . import pi_runner
+    if pi_runner.enabled():
+        ctx = preparation.current()
+        if not ctx:
+            raise BusinessError(409, "Pi harness 需要受预算管理的准备任务")
+        effective_stage = stage or toolbox.stage
+        key = f"{effective_stage}:{schema_name}"
+        client = ctx.pi_clients.get(key)
+        if client is None:
+            client = pi_runner.PiTaskClient(
+                preparation_id=ctx.id, stage=effective_stage, toolbox=toolbox,
+                model_role=model_role, schema_name=schema_name, schema=schema,
+                max_turns=max_turns,
+            )
+            ctx.pi_clients[key] = client
+        else:
+            client.toolbox = toolbox
+        return client.run(prompt, progress_cb=progress_cb)
+
     prof = config.profile("agent")
     if not prof["api_key"]:
         raise BusinessError(503, "请先在设置页配置 Agent API Key")

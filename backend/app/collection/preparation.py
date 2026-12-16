@@ -77,6 +77,7 @@ class Preparation:
         self.status = "running"
         self.reason = ""
         self.phase = "prepare"
+        self.pi_clients: dict[str, Any] = {}
         attempt = jobs.repository.current_attempt.get()
         self.job_id = attempt[0] if attempt else ""
         with db_session() as db:
@@ -282,6 +283,12 @@ def prepared(fn):
             raise
         finally:
             try:
+                for client in ctx.pi_clients.values():
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                ctx.pi_clients.clear()
                 ctx.persist()
             finally:
                 _current.reset(token)

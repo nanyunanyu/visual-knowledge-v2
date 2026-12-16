@@ -13,6 +13,9 @@ x-backend-env: &backend_env
   S3_PREFIX: ${S3_PREFIX:-vk-assets}
   SANDBOX_URL: http://script-sandbox:8090
   SANDBOX_AUTH_TOKEN: ${SANDBOX_AUTH_TOKEN:-workbench-sandbox-v2-local}
+  PI_AGENT_URL: ws://pi-agent:8091
+  PI_AGENT_TOKEN: ${PI_AGENT_TOKEN:-workbench-pi-v1-local}
+  AGENT_HARNESS: ${AGENT_HARNESS:-legacy}
   V1_IMAGES_DIR: /workbench/v1-images
 
 x-backend: &backend
@@ -103,6 +106,7 @@ services:
     networks:
       - default
       - sandbox_control
+      - agent_control
     depends_on:
       postgres:
         condition: service_healthy
@@ -200,12 +204,31 @@ services:
     ports:
       - "${V2_HTTP_BIND:-127.0.0.1}:${V2_HTTP_PORT:-18081}:80"
 
+  pi-agent:
+    image: visual-knowledge-v2-pi-agent:local
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: pi-agent/Dockerfile
+    environment:
+      PI_AGENT_TOKEN: ${PI_AGENT_TOKEN:-workbench-pi-v1-local}
+      PORT: 8091
+    networks:
+      - agent_control
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8091/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
 volumes:
   postgres_v2_data:
   redis_v2_data:
 
 networks:
   sandbox_control:
+    internal: true
+  agent_control:
     internal: true
   sandbox_egress:
     internal: true

@@ -14,3 +14,6 @@ frontend/dist/
 *.tsbuildinfo
 .idea/
 .vscode/
+
+pi-agent/node_modules/
+pi-agent/dist/

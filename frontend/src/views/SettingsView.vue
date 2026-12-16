@@ -47,7 +47,7 @@ watch(() => props.section, (section) => {
 </script>
 
 <template>
-  <div class="mx-auto grid max-w-[84rem] items-start gap-5 xl:grid-cols-[11.5rem_minmax(0,1fr)] xl:gap-8">
+  <div class="mx-auto grid w-full max-w-[84rem] items-start gap-5 xl:grid-cols-[11.5rem_minmax(0,1fr)] xl:gap-8">
     <nav aria-label="系统设置分类" class="hidden space-y-5 rounded-xl border border-slate-200 bg-white p-3 xl:sticky xl:top-22 xl:block dark:border-slate-800 dark:bg-slate-900">
       <div v-for="group in settingsGroups" :key="group.label">
         <p class="px-2.5 pb-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">{{ group.label }}</p>
@@ -72,7 +72,7 @@ watch(() => props.section, (section) => {
       </optgroup>
     </select>
 
-    <div class="@container min-w-0 space-y-5">
+    <div class="@container min-w-0 space-y-5" :class="{ 'max-w-[52.5rem]': section === 'rates' }">
       <header class="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-2 border-b border-slate-200 pb-4 dark:border-slate-800">
         <h1 class="text-2xl font-semibold tracking-tight">{{ activeSection?.label }}</h1>
         <StatusBadge
@@ -80,7 +80,7 @@ watch(() => props.section, (section) => {
           :label="configuration.sandbox?.available ? '沙盒在线' : '沙盒不可用'"
           :tone="configuration.sandbox?.available ? 'emerald' : 'red'"
         />
-        <RouterLink v-if="section === 'alerts'" :to="{ name: 'alerts' }" class="settings-button ml-auto">告警记录</RouterLink>
+        <RouterLink v-if="section === 'alerts'" :to="{ name: 'alerts' }" class="settings-button ml-auto py-1">告警记录</RouterLink>
       </header>
 
       <div v-if="isFlowSection && !configuration" class="settings-card">

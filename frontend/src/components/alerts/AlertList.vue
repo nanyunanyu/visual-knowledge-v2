@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { api, fmtDate, type Data } from "../../api";
-import { toast } from "../../api";
+import { api, fmtDate, toast, type Data } from "../../api";
 
 const props = defineProps<{ items: Data[] }>();
 const emit = defineEmits<{ changed: [] }>();
@@ -21,15 +20,12 @@ async function acknowledge(id: number) {
 </script>
 
 <template>
-  <section class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+  <section aria-label="告警列表" class="settings-card">
     <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="text-sm font-semibold">预警记录</h2>
-        <p class="mt-1 text-xs text-slate-500">{{ items.filter((item) => item.status !== 'resolved').length }} 条待处理</p>
-      </div>
+      <p class="text-sm text-slate-600 dark:text-slate-400">{{ items.length - resolvedCount }} 条未恢复</p>
       <button v-if="resolvedCount" type="button" class="text-xs text-slate-500 hover:text-sky-600" @click="showResolved = !showResolved">{{ showResolved ? '隐藏已恢复' : `查看已恢复（${resolvedCount}）` }}</button>
     </div>
-    <div v-if="!visible.length" class="py-8 text-center text-sm text-slate-400">当前没有待处理预警</div>
+    <div v-if="!visible.length" class="py-8 text-center text-sm text-slate-500 dark:text-slate-400">当前没有未恢复的告警</div>
     <div v-else class="space-y-2">
       <article v-for="item in visible" :key="item.id" class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-100 px-3 py-3 dark:border-slate-800">
         <div class="min-w-0 flex-1">

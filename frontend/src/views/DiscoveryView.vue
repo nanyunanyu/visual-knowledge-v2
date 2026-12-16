@@ -114,7 +114,7 @@ onMounted(() => void load());
     <AppDialog v-model:open="discModal" title="启动自主探索">
       <form class="space-y-3 text-sm" @submit.prevent="startDiscovery">
         <div v-if="!discData.config?.search_verified" class="rounded-lg bg-amber-50 p-2.5 text-xs text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
-          请先在 <RouterLink to="/models?tab=tasks" class="font-medium underline">模型管理</RouterLink> 通过主 Agent 网页搜索检查。
+          请先在 <RouterLink :to="{ name: 'settings-tasks' }" class="font-medium underline">任务绑定</RouterLink> 通过主 Agent 网页搜索检查。
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium">目标学科（留空按 15 个重点学科缺口优先）</label>

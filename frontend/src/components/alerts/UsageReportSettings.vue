@@ -83,7 +83,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); });
 </script>
 
 <template>
-  <section class="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+  <section class="settings-card space-y-4">
     <div class="flex items-center gap-1"><h2 class="text-sm font-semibold">定时用量汇总</h2><HelpTooltip label="定时用量汇总说明" text="发送所选范围的 token 和费用，零消耗也发送。共用下方 SMTP 和收件人，开关独立于预警邮件。" /></div>
     <p v-if="loading" class="text-xs text-slate-400">加载配置中…</p>
     <template v-else-if="state">
@@ -105,7 +105,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); });
         <HelpTooltip label="汇总间隔说明" text="输入正整数，间隔支持 1 分钟至 365 天。" />
       </div>
       <div class="max-w-sm space-y-1 text-sm"><div class="flex items-center gap-1"><label for="usage-report-next-run">下次发送时间（北京时间）</label><HelpTooltip label="下次发送时间说明" text="请选择未来时间，后续按此时间和已选间隔发送。" /></div><input id="usage-report-next-run" v-model="nextRunLocal" type="datetime-local" :disabled="!enabled" class="w-full rounded-lg border border-slate-200 px-3 py-2 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950" /></div>
-      <dl class="grid gap-3 rounded-lg bg-slate-50 p-3 text-xs sm:grid-cols-2 dark:bg-slate-950">
+      <dl class="grid gap-3 rounded-lg bg-slate-50 p-3 text-xs @lg:grid-cols-2 dark:bg-slate-950">
         <div><dt class="text-slate-500">下次发送（北京时间）</dt><dd class="mt-1">{{ date(state.next_run_at) }}</dd></div>
         <div><dt class="text-slate-500">上次成功（北京时间）</dt><dd class="mt-1">{{ date(state.last_sent_at) }}</dd></div>
         <div><dt class="text-slate-500">最近发送状态</dt><dd class="mt-1">{{ state.last_status ? statusLabels[state.last_status] : '尚未发送' }}<span v-if="state.attempts"> · 已尝试 {{ state.attempts }}/5 次</span></dd></div>

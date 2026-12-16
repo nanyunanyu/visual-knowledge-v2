@@ -52,7 +52,7 @@ onMounted(() => void load());
         <p class="mt-0.5 text-sm text-slate-500 dark:text-slate-400">以站点完结度与 30 学科缺口为核心的生产监控面板</p>
       </div>
       <div class="flex items-center gap-2">
-        <button type="button" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800" @click="router.push('/alerts')">生产预警</button>
+        <RouterLink :to="{ name: 'alerts' }" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800">告警记录</RouterLink>
         <button
           type="button"
           class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
@@ -108,7 +108,7 @@ onMounted(() => void load());
     <section v-if="dash" class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h2 class="text-sm font-semibold">AI 模型调用与消耗</h2>
-        <button type="button" class="text-xs text-slate-500 hover:text-sky-600" @click="router.push('/models?tab=rates')">模型费率设置 →</button>
+        <RouterLink :to="{ name: 'settings-rates' }" class="text-xs text-slate-500 hover:text-sky-600">模型费率设置 →</RouterLink>
       </div>
       <div class="mt-4 grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
         <div class="min-w-0">

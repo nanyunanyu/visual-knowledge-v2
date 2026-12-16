@@ -8,7 +8,6 @@ import {
   Archive,
   CheckSquare,
   Compass,
-  Cpu,
   Globe,
   Layers,
   Moon,
@@ -21,7 +20,8 @@ import { useSitesListReturn } from "./composables/useSitesListLocation";
 
 const route = useRoute();
 const sitesListReturn = useSitesListReturn();
-const compactLayout = computed(() => route.name === "sites");
+const inSettings = computed(() => route.meta.settings === true);
+const compactLayout = computed(() => inSettings.value || route.name === "alerts" || route.name === "sites");
 const theme = ref<"light" | "dark">("light");
 const authEnabled = ref(true);
 const authenticated = ref(false);
@@ -94,9 +94,8 @@ const navItems = [
   { path: "/discovery", label: "探索与导入", icon: Compass },
   { path: "/review", label: "图文审核", icon: CheckSquare },
   { path: "/quality", label: "质量门禁", icon: ShieldAlert },
-  { path: "/models", label: "模型管理", icon: Cpu },
   { path: "/model-calls", label: "模型调用记录", icon: ScrollText },
-  { path: "/alerts", label: "生产预警", icon: BellRing },
+  { path: "/alerts", label: "告警记录", icon: BellRing },
   { path: "/deliveries", label: "交付打包", icon: Archive },
 ];
 </script>
@@ -178,7 +177,7 @@ const navItems = [
           :class="[
             'flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors',
             compactLayout && 'justify-center md:justify-start',
-            route.path.startsWith('/settings')
+            inSettings
               ? 'bg-slate-900 text-white dark:bg-sky-500/20 dark:text-sky-300'
               : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100',
           ]"
@@ -192,7 +191,7 @@ const navItems = [
     <div class="flex min-w-0 flex-1 flex-col">
       <header class="sticky top-0 z-20 flex h-14 items-center justify-between gap-2 border-b border-slate-200 bg-white/85 backdrop-blur dark:border-slate-800 dark:bg-slate-900/85" :class="compactLayout ? 'px-3 sm:px-6' : 'px-6'">
         <div class="flex min-w-0 items-center gap-2 text-sm">
-          <span class="shrink-0 text-slate-500">工作台</span>
+          <span class="shrink-0 text-slate-500">{{ inSettings ? "系统设置" : "工作台" }}</span>
           <span aria-hidden="true" class="text-slate-300 dark:text-slate-700">/</span>
           <span class="font-semibold">{{ route.meta.title }}</span>
         </div>

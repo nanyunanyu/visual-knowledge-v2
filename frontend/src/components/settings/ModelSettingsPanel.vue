@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { api, fmtDate, toast } from "../../api";
 import {
   checkTaskModel, fetchConnectionCatalog, loadModelSettings, removeConnection, roles, saveConnection,
@@ -11,7 +11,7 @@ import StatusBadge from "../ui/StatusBadge.vue";
 import ModelRateEditor from "./ModelRateEditor.vue";
 import ModelModalitiesField from "./ModelModalitiesField.vue";
 
-const props = defineProps<{ section: "providers" | "tasks" }>();
+const props = defineProps<{ section: "providers" | "tasks" | null }>();
 const roleLabels: Record<ModelRole, string> = { main: "主 Agent", sub: "子 Agent", vision: "视觉", audit: "审核" };
 const efforts: Effort[] = ["minimal", "low", "medium", "high", "xhigh"];
 const state = ref<ModelSettings | null>(null);
@@ -70,6 +70,13 @@ const bindingDrafts = ref<Partial<Record<ModelRole, { model: string; effort: Eff
 const compatibleOnly = ref(true);
 const pendingDelete = ref<{ name: string; modelId?: string } | null>(null);
 const deleteOpen = computed({ get: () => !!pendingDelete.value, set: (open) => { if (!open) pendingDelete.value = null; } });
+
+watch(() => props.section, (section) => {
+  if (section === "providers") return;
+  catalogOpen.value = false;
+  modelOpen.value = false;
+  pendingDelete.value = null;
+});
 
 function applyState(next: ModelSettings) {
   state.value = next;
@@ -164,7 +171,7 @@ function pullModels() {
     catalogRevision.value = result.revision;
     catalogQuery.value = "";
     checkedNewModels.value = [];
-    catalogOpen.value = true;
+    catalogOpen.value = props.section === "providers";
   });
 }
 
@@ -295,14 +302,14 @@ onMounted(() => { void load(); void refreshSearch(); });
     <button v-if="loadError" class="action mt-2" type="button" @click="load">重新加载</button>
   </div>
   <div v-else class="space-y-4">
-    <div v-show="props.section === 'providers'" class="grid items-start gap-4 lg:grid-cols-[minmax(14rem,20rem)_minmax(0,1fr)]">
-      <aside class="card">
+    <div v-show="props.section === 'providers'" class="grid items-start gap-4 @3xl:grid-cols-[minmax(13rem,15rem)_minmax(0,1fr)]">
+      <aside class="card min-w-0">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="text-sm font-semibold">服务商</h2>
           <button class="action primary" type="button" :disabled="!!busy" @click="editConnection(null)">添加服务商</button>
         </div>
         <input v-model="providerQuery" type="search" class="control" aria-label="搜索服务商" placeholder="搜索服务商或地址" />
-        <div class="max-h-96 space-y-1 overflow-y-auto lg:max-h-[65vh]">
+        <div class="max-h-48 space-y-1 overflow-y-auto @3xl:max-h-[65vh]">
           <p v-if="!filteredProviders.length" class="px-2 py-3 text-slate-500">{{ providerQuery ? "没有匹配的服务商" : "尚未添加服务商" }}</p>
           <button v-for="item in filteredProviders" :key="item.id" type="button"
             class="action flex w-full flex-col items-start gap-1 px-3 py-2 text-left"
@@ -316,17 +323,17 @@ onMounted(() => { void load(); void refreshSearch(); });
           </button>
         </div>
       </aside>
-      <section class="card min-w-0">
+      <section class="card @container/connection min-w-0">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="break-all text-sm font-semibold">{{ provider?.name ?? "新建服务商" }}</h2>
           <button class="action" type="button" :disabled="!!busy" @click="load">重新加载</button>
         </div>
-      <form class="grid gap-3 md:grid-cols-3" @submit.prevent="persistConnection">
+      <form class="grid gap-3 @sm/connection:grid-cols-2" @submit.prevent="persistConnection">
         <label class="field">服务商名称<input v-model="providerDraft.name" class="control" required maxlength="100" :disabled="!!busy" /></label>
-        <label class="field">Base URL<input v-model="providerDraft.base_url" class="control" required maxlength="2000" placeholder="https://api.example.com/v1" :disabled="!!busy" /></label>
+        <label class="field @sm/connection:col-span-2">Base URL<input v-model="providerDraft.base_url" class="control" required maxlength="2000" placeholder="https://api.example.com/v1" :disabled="!!busy" /></label>
         <label class="field">API Key<input v-model="providerDraft.api_key" class="control" type="password" autocomplete="new-password"
           :placeholder="provider?.api_key_configured ? '已配置，留空保留' : '输入密钥'" :disabled="!!busy || providerDraft.clear_api_key" /></label>
-        <div class="flex flex-wrap items-center gap-2 md:col-span-3">
+        <div class="flex flex-wrap items-center gap-2 @sm/connection:col-span-2">
           <label v-if="provider?.api_key_configured" class="mr-auto flex items-center gap-2">
             <input v-model="providerDraft.clear_api_key" type="checkbox" :disabled="!!busy || !!providerDraft.api_key" /> 清除此连接的密钥
           </label>
@@ -339,7 +346,7 @@ onMounted(() => { void load(); void refreshSearch(); });
       <div v-if="provider" class="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="font-semibold">模型目录</h3>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
             <button class="action" type="button" :disabled="!!busy || !provider.enabled || !provider.api_key_configured" @click="pullModels">{{ busy === "catalog" ? "拉取中…" : "拉取模型" }}</button>
             <button class="action" type="button" :disabled="!!busy" @click="openModel()">手动添加</button>
           </div>
@@ -359,7 +366,7 @@ onMounted(() => { void load(); void refreshSearch(); });
                 上下文 {{ model.context_length?.toLocaleString() ?? "未知" }}
               </p>
             </div>
-            <div class="flex gap-2">
+            <div class="flex flex-wrap gap-2">
               <button type="button" class="action" :aria-label="`编辑 ${model.upstream_id}`" :disabled="!!busy" @click="openModel(model)">编辑</button>
               <button type="button" class="action" :aria-label="`费用 ${model.upstream_id}`" :disabled="!!busy" @click="openModel(model, 'rate')">费用</button>
               <button type="button" class="action danger" :aria-label="`删除 ${model.upstream_id}`" :disabled="!!busy"
@@ -376,7 +383,7 @@ onMounted(() => { void load(); void refreshSearch(); });
         <h2 class="text-sm font-semibold">任务模型</h2>
         <label class="flex items-center gap-2"><input v-model="compatibleOnly" type="checkbox" /> 隐藏标记为不支持所需能力的模型</label>
       </div>
-      <div class="grid gap-3 lg:grid-cols-2">
+      <div class="grid gap-3 @2xl:grid-cols-2">
         <form v-for="role in roles" :key="role" class="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800" @submit.prevent="persistBinding(role)">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h3 class="font-semibold">{{ roleLabels[role] }}</h3>

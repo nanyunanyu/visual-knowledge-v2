@@ -55,15 +55,15 @@ onMounted(load);
 </script>
 
 <template>
-  <section id="production-alert-rules" class="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+  <section id="production-alert-rules" class="settings-card space-y-4">
     <div class="flex items-center gap-1">
       <h2 class="text-sm font-semibold">生产异常规则配置</h2>
       <HelpTooltip label="生产异常规则说明" text="全局生效，保存后通常一分钟内更新。关闭规则或提高阈值后，不再满足条件的预警自动恢复。邮件由下方通知开关控制。" />
     </div>
     <p v-if="loading" class="text-xs text-slate-400" role="status">加载规则配置中…</p>
     <form v-else-if="form" class="space-y-4" novalidate @submit.prevent="save">
-      <div class="grid gap-4 md:grid-cols-2">
-        <fieldset :disabled="saving" class="space-y-3 rounded-lg border border-slate-100 p-4 dark:border-slate-800">
+      <div class="grid gap-4 @lg:grid-cols-2">
+        <fieldset :disabled="saving" class="min-w-0 space-y-3 rounded-lg border border-slate-100 p-4 dark:border-slate-800">
           <legend class="px-1 text-sm font-medium">未成功入库预警</legend>
           <label class="flex items-center gap-2 text-sm">
             <input v-model="form.no_ingest_enabled" type="checkbox" />启用未入库预警
@@ -74,7 +74,7 @@ onMounted(load);
           </div>
           <input id="no-ingest-hours" v-model.number="form.no_ingest_hours" type="number" min="1" max="720" step="1" required :disabled="!form.no_ingest_enabled" class="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950" />
         </fieldset>
-        <fieldset :disabled="saving" class="space-y-3 rounded-lg border border-slate-100 p-4 dark:border-slate-800">
+        <fieldset :disabled="saving" class="min-w-0 space-y-3 rounded-lg border border-slate-100 p-4 dark:border-slate-800">
           <legend class="px-1 text-sm font-medium">大量 Token 消耗但无新增数据</legend>
           <label class="flex items-center gap-2 text-sm">
             <input v-model="form.token_without_ingest_enabled" type="checkbox" />启用 Token 无新增预警

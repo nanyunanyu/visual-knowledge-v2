@@ -51,7 +51,7 @@ onMounted(load);
 </script>
 
 <template>
-  <section class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+  <section class="settings-card">
     <div class="mb-4 flex items-center gap-1">
       <h2 class="text-sm font-semibold">邮件通知设置</h2>
       <HelpTooltip label="邮件通知说明" text="SMTP 和收件人供预警、用量汇总共用。预警触发和恢复时发邮件，持续中的同一预警不重复发送。" />
@@ -62,11 +62,11 @@ onMounted(load);
       启用生产预警邮件通知
     </label>
 
-    <div class="grid gap-4 sm:grid-cols-2">
+    <div class="grid gap-4 @lg:grid-cols-2">
       <label class="space-y-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">SMTP 主机
         <input v-model="form.host" required autocomplete="url" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100" placeholder="smtp.example.com" />
       </label>
-      <div class="grid grid-cols-[1fr_1fr] gap-3">
+      <div class="grid grid-cols-2 gap-3">
         <label class="space-y-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">端口
           <input v-model.number="form.port" type="number" min="1" max="65535" required class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100" />
         </label>

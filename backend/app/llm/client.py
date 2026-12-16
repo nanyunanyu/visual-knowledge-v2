@@ -25,8 +25,7 @@ from ..usage import begin_model_call, finish_model_call, model_call_chain
 Protocol = Literal["responses", "chat_completions"]
 _ENDPOINT_PREFERENCE: dict[tuple[str, str, bytes], Protocol] = {}
 _ENDPOINT_PREFERENCE_LOCK = threading.Lock()
-_DISCONNECT_RETRIES = 5
-_DISCONNECT_RETRY_DELAY = 0.5
+_RETRY_DELAYS = (2, 5)
 
 _UNSUPPORTED_RESPONSES_RE = re.compile(
     r"(?:not\s+implemented|unimplemented|does\s+not\s+support\s+responses|unsupported\s+endpoint|unknown\s+endpoint|invalid\s+url|no\s+route|messages\s+is\s+required)",
@@ -117,7 +116,7 @@ def _provider_conn_error(action: str, exc: OSError, *, before_response: bool) ->
         detail = "模型连接中断"
     else:
         detail = "无法连接模型服务"
-    return ProviderTransportError(action, detail, retryable=before_response and connection_dropped(reason))
+    return ProviderTransportError(action, detail, retryable=connection_dropped(reason) or isinstance(reason, TimeoutError))
 
 
 def _json_object_text(text: str) -> str:
@@ -237,7 +236,7 @@ def _response_from_stream(
     if completed is not None:
         return completed
     if require_terminal:
-        raise ProviderTransportError(action, "模型响应流在完成前中断")
+        raise ProviderTransportError(action, "模型响应流在完成前中断", retryable=True)
     if output or text or reasoning:
         merged_output = list(output)
         joined = "".join(text).strip()
@@ -577,6 +576,7 @@ def responses_request_with_fallback(
     timeout: float = 120,
     on_protocol: Callable[[Protocol], None] | None = None,
     retry_disconnect: bool = False,
+    on_retry: Callable[[int], None] | None = None,
     stream_responses: bool = False,
 ) -> dict[str, Any]:
     clean_base = base.rstrip("/")
@@ -584,11 +584,11 @@ def responses_request_with_fallback(
     with _ENDPOINT_PREFERENCE_LOCK:
         preferred = _ENDPOINT_PREFERENCE.get(cache_key)
 
-    retries_left = _DISCONNECT_RETRIES if retry_disconnect else 0
+    retries = 0
     deadline = time.monotonic() + timeout if retry_disconnect else None
 
     def send(url: str, request_body: dict[str, Any], *, require_event: bool = False) -> dict[str, Any]:
-        nonlocal retries_left
+        nonlocal retries
         options = {"require_response_event": True} if require_event else {}
         if deadline is None:
             return provider_request(url, api_key, action, request_body, timeout=timeout, **options)
@@ -599,10 +599,15 @@ def responses_request_with_fallback(
             try:
                 return provider_request(url, api_key, action, request_body, timeout=remaining, **options)
             except ProviderTransportError as exc:
-                if not (retries_left and exc.retryable and deadline - time.monotonic() >= 1 + _DISCONNECT_RETRY_DELAY):
+                if not exc.retryable or retries >= len(_RETRY_DELAYS):
                     raise
-                retries_left -= 1
-                time.sleep(_DISCONNECT_RETRY_DELAY)
+                delay = _RETRY_DELAYS[retries]
+                if deadline - time.monotonic() < delay + 1:
+                    raise
+                retries += 1
+                if on_retry:
+                    on_retry(retries)
+                time.sleep(delay)
 
     if preferred == "chat_completions":
         try:

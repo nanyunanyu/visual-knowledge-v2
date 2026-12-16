@@ -68,6 +68,16 @@ cd backend
 python -m app.commands.cli sync-collectors
 ```
 
+## 图片来源、验收和续编
+
+升级到 `0012_capture_scope` 后需要同时更新后端、沙箱和前端。现有已激活的旧脚本保留原执行范围。V3 验收以栏目为单位，只有独立验证通过的栏目和入口可以运行。待核查栏目保留采集进度。新版本覆盖减少时，请在脚本实验室核对通过和待核查列表，再手动切换。
+
+- 普通图片和官方静态 SVG 直接输出 `image_url`。SVG 由沙箱在禁止网络请求的页面内转换，默认长边 2048 像素，最长边上限 4096。PNG 用于识图、预览和交付，SVG 原件通过资产详情下载。
+- 对于用记录 ID 构造图片地址的 JSON API，在 `extraction` 中指定 `id_path`、同源 `image_template` 和可选 `detail_template`，模板仅允许一个 `{id}`。脚本返回同一 ID 的 `stable_id`。可用 `required_path` 指定必要图片数据，值为空的记录返回 `{"event":"skip","reason":"missing_image","stable_id":"…"}`。网络异常不能当作缺图跳过。
+- 对网页元素，在 `extraction` 中指定 `items_css`，`capture_method` 选 `browser_download`、`inline_svg` 或 `element_screenshot`。脚本返回同名方式、等于 `items_css` 的 `selector`、从 0 开始的 `index`、`page_url`、唯一的 `stable_id` 以及去除原片段并追加 `#element-序号` 的 `image_url`。沙箱重新定位并采集，目标应能在来源页重现。旧脚本仍可运行本地文件模式，新版本需提供可复核的来源。
+- “继续编写”调用 `POST /api/v1/sites/{site_id}/author` 并传入 `resume_report_id`。新任务引用上次清单与候选代码，重新取得本轮凭据。传输中断最多重试两次，等待 2 秒和 5 秒，所有请求共享原调用期限。预算耗尽后需手动续编。
+- 在仓库根目录运行 `docker compose run --rm --no-deps -T script-sandbox python - < backend/tests/browser_capture_smoke.py`，可用本地图表验证 Canvas、WebGL、内联 SVG 和空白截图拦截。
+
 ## Local Development & Tests
 
 网站图片说明辅助知识点生成的字段契约、模块清单、兼容范围与部署步骤见 [功能说明](docs/source-image-context.md)。

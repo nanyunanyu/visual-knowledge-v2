@@ -17,6 +17,7 @@ const sitesListReturn = useSitesListReturn();
 const siteId = computed(() => String(route.params.id || ""));
 
 const site = ref<Data | null>(null);
+const methodLabels: Record<string,string> = {download: "原图下载", browser_download: "浏览器下载", svg: "SVG 转换", inline_svg: "内联 SVG", element_screenshot: "元素截图"};
 const activeTab = ref<"scopes" | "script" | "reports" | "runs">("scopes");
 const loading = ref(true);
 const busy = ref(false);
@@ -82,6 +83,36 @@ const prepFailure = computed<Data | null>(() => {
   return latestPrep;
 });
 
+const activeScopes = computed(() => site.value?.adapters?.find((a: Data) => a.id === site.value?.active_adapter_id)?.verified_scopes);
+const latest = computed(() => site.value?.latest_report);
+const trials = computed<Data[]>(() => latest.value?.trial_results || []);
+const failureHelp = computed(() => {
+  const reason = String(site.value?.access_block_reason || prepFailure.value?.error || site.value?.last_error || "");
+  if (site.value?.access_block_reason) return "访问受限，请检查站点凭据";
+  if (/模型|Pi Agent/.test(reason)) return "模型连接异常，请检查模型服务后续编";
+  if (/预算|上限/.test(reason)) return "任务预算已用完，可从已保存的进度续编";
+  if (/SVG|JPEG|PNG|图片格式/.test(reason)) return "原图格式待核查，续编时可使用 SVG 转换或浏览器元素采集";
+  if (/分页|游标|断点/.test(reason)) return "分页或断点验证未通过，请检查续采结果";
+  if (/证据|来源/.test(reason)) return "图片来源待核实，请查看探测报告";
+  if (/TLS|SSL|连接|超时/.test(reason)) return "站点连接异常，请在网络恢复后重试";
+  return reason.slice(0, 85);
+});
+
+function openCandidate() {
+  syncEditor(site.value?.adapters?.find((a: Data) => a.id === latest.value?.adapter_id));
+  activeTab.value = "script";
+}
+
+async function switchVersion() {
+  const report = selectedAdapter.value?.verification_report;
+  if (!report || !window.confirm("确认切换到此版本？可采集栏目为 " + report.allowed_scope_keys.join("、") + "。其他栏目将暂停，原有断点保留。")) return;
+  try {
+    await api("/sites/" + siteId.value + "/adapters/" + selectedAdapterId.value + "/activate", { method: "POST" });
+    await load(true);
+    toast.success("已切换活动版本");
+  } catch (e) { toast.error((e as Error).message); }
+}
+
 const jobStageDisplay = computed(() => {
   const job = activeJob.value;
   if (!job) return null;
@@ -135,11 +166,11 @@ async function load(background = false) {
       if (donePrep) {
         if (donePrep.status === "completed") {
           const result = donePrep.result || {};
-          toast.success(prev.kind === "site_map" ? "候选盘点已保存" : result.activated ? "验收通过，已激活新版本" : result.verification_status === "verified" ? "复验通过，活动版本保持当前选择" : "候选已保留，请查看报告中的缺项");
+          toast.success(prev.kind === "site_map" ? "候选盘点已保存" : result.activated ? "已启用验收通过的栏目" : result.verification_status === "verified" ? "复验通过，活动版本保持当前选择" : "候选已保留，请查看报告中的缺项");
           const latest = (res.adapters || [])[0];
           if (latest) syncEditor(latest);
         } else if (donePrep.status === "failed") {
-          toast.error(`${SITE_JOB_KIND_META[prev.kind]?.label || "任务"}失败：${donePrep.error || "请查看详情"}`);
+          toast.error(`${SITE_JOB_KIND_META[prev.kind]?.label || "任务"}失败：${failureHelp.value || "请查看详情"}`);
         }
       }
     }
@@ -165,10 +196,10 @@ async function toggleFlag(field: "auto_process_ai" | "schedule_enabled" | "needs
   }
 }
 
-async function trigger(kind: "map" | "author") {
+async function trigger(kind: "map" | "author", resume = "") {
   busy.value = true;
   try {
-    await api(`/sites/${siteId.value}/${kind}`, { method: "POST" });
+    await api(`/sites/${siteId.value}/${kind}`, { method: "POST", ...(resume ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify({resume_report_id: resume})} : {}) });
     toast.success(kind === "map" ? "已排队站点结构盘点" : "已排队 AI 编写与完整验收");
     await load(true);
   } catch (e) {
@@ -219,6 +250,8 @@ async function dryRun(saveAndActivate: boolean) {
       body: JSON.stringify({
         script_code: codeDraft.value,
         strategy_summary: strategyDraft.value,
+        manifest: selectedAdapter.value?.manifest || {},
+        scope_key: selectedAdapter.value?.manifest?.scopes?.[0]?.scope_key || "default",
         save_if_passed: saveAndActivate,
       }),
     });
@@ -242,7 +275,7 @@ async function saveDraftOnly() {
     const res = await api<Data>(`/sites/${siteId.value}/adapters/draft`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ script_code: codeDraft.value, strategy_summary: strategyDraft.value, activate: false }),
+      body: JSON.stringify({ script_code: codeDraft.value, strategy_summary: strategyDraft.value, manifest: selectedAdapter.value?.manifest || {}, activate: false }),
     });
     toast.success(`已保存为草稿 v${res.version}`);
     selectedAdapterId.value = res.id;
@@ -474,7 +507,19 @@ onUnmounted(() => {
           最近一次「{{ SITE_JOB_KIND_META[prepFailure.kind]?.label || prepFailure.kind }}」失败（{{ fmtDate(prepFailure.updated_at) }}）
         </div>
         <div v-else class="font-semibold">最近异常</div>
-        <div class="break-words text-rose-700 dark:text-rose-300">{{ site.access_block_reason || prepFailure?.error || site.last_error }}</div>
+        <p>{{ failureHelp }}</p>
+        <p v-if="latest && latest.job_id === prepFailure?.id" class="pt-1">
+          探测 {{ latest.budget?.probes || 0 }} 次 · 试跑 {{ latest.budget?.trials || 0 }} 次 · 重试 {{ latest.budget?.retries || 0 }} 次
+          <span v-if="trials.length"> · 最近有效样图 {{ trials[trials.length - 1]?.valid || 0 }} 张</span>
+        </p>
+        <div v-if="latest && latest.job_id === prepFailure?.id" class="flex gap-3 py-2 font-medium">
+          <button :disabled="busy || !!activeJob" @click="trigger('author', latest.id)">继续编写</button>
+          <button v-if="latest.adapter_id" @click="openCandidate">查看候选脚本</button>
+          <button @click="activeTab = 'reports'">验收报告</button>
+        </div>
+        <details><summary class="cursor-pointer">技术详情</summary>
+          <p class="max-h-44 overflow-auto whitespace-pre-wrap break-all">{{ site.access_block_reason || prepFailure?.error || site.last_error }}</p>
+        </details>
       </div>
     </div>
 
@@ -575,7 +620,8 @@ onUnmounted(() => {
                 <a :href="sc.entry_url" target="_blank" class="text-sky-600 hover:underline dark:text-sky-400">{{ sc.entry_url }}</a>
               </td>
               <td class="px-3 py-2.5">
-                <StatusBadge :label="SCOPE_STATUS_META[sc.status]?.label || sc.status" :tone="SCOPE_STATUS_META[sc.status]?.tone" />
+                <span v-if="activeScopes && sc.status !== 'skipped' && activeScopes[sc.scope_key] !== sc.entry_url" class="text-amber-700 dark:text-amber-300">待核查</span>
+                <StatusBadge v-else :label="SCOPE_STATUS_META[sc.status]?.label || sc.status" :tone="SCOPE_STATUS_META[sc.status]?.tone" />
               </td>
               <td class="max-w-44 truncate px-3 py-2.5 font-mono text-[11px] text-slate-500">{{ sc.cursor || "（空）" }}</td>
               <td class="px-3 py-2.5 tabular-nums">
@@ -634,7 +680,7 @@ onUnmounted(() => {
             <button type="button" :disabled="dryRunning || Boolean(activeJob)" class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-50 dark:bg-sky-500" @click="dryRun(true)">
               <Loader2 v-if="dryRunning" class="h-3.5 w-3.5 animate-spin" />
               <CheckCircle2 v-else class="h-3.5 w-3.5" />
-              {{ dryRunning ? "验证中..." : "完整验收通过后激活" }}
+              {{ dryRunning ? "验证中..." : "按栏目验收并启用" }}
             </button>
           </div>
         </div>
@@ -650,7 +696,14 @@ onUnmounted(() => {
       <div class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <h3 class="text-sm font-semibold">所选版本验收摘要</h3>
         <p class="text-xs text-slate-500">当前活动版本：{{ site.adapters?.find((a: Data) => a.id === site?.active_adapter_id)?.version || '无' }} · 所选版本：{{ selectedAdapter?.version || '无' }}</p>
+        <p v-if="selectedAdapter?.verification_report?.allowed_scope_keys?.length" class="break-all text-xs text-emerald-700">通过栏目 {{ selectedAdapter.verification_report.allowed_scope_keys.join("、") }}</p>
+        <p v-if="selectedAdapter?.verification_report?.pending_scope_keys?.length" class="break-all text-xs text-amber-700">待核查 {{ selectedAdapter.verification_report.pending_scope_keys.join("、") }}</p>
+        <p v-for="t in trials.filter(t => t.adapter_id === selectedAdapterId)" :key="t.at" class="text-xs">
+          {{ fmtDate(t.at) }} · 有效样图 {{ t.valid }} 张 · {{ t.complete ? '试跑结束' : '试跑未完成' }}
+        </p>
         <div v-if="selectedAdapter" class="flex flex-wrap gap-2 text-xs">
+          <button v-if="selectedAdapter.verification_report?.allowed_scope_keys?.length && ['verified','partial'].includes(selectedAdapter.verification_status)" :disabled="!!activeJob" class="rounded border px-2 py-1" @click="switchVersion">确认启用已验收栏目</button>
+          <button v-if="latest?.id && !activeJob" class="rounded border px-2 py-1" :disabled="busy" @click="trigger('author', latest.id)">从最近报告续编</button>
           <button type="button" :disabled="Boolean(activeJob)" class="rounded border px-2 py-1 disabled:opacity-50" @click="verifyVersion(false)">复验此版本</button>
           <button type="button" :disabled="Boolean(activeJob)" class="rounded border px-2 py-1 disabled:opacity-50" @click="verifyVersion(true)">验收通过后激活此版本</button>
         </div>
@@ -712,7 +765,9 @@ onUnmounted(() => {
             <div class="font-medium text-slate-500">下载样本检查</div>
             <div v-for="(s, idx) in dryRunReport.sample_checks" :key="idx" class="rounded border border-slate-100 p-2 dark:border-slate-800">
               <div class="flex items-center justify-between">
-                <a :href="s.url" target="_blank" class="truncate text-sky-600 underline">样本 {{ idx + 1 }}</a>
+                <img v-if="s.preview_key" class="mr-2 h-20 w-28 rounded bg-white object-contain" :src="'/api/v1/sites/' + siteId + '/adapters/' + selectedAdapterId + '/samples/' + idx" loading="lazy" alt="验收样图" />
+                <a v-if="/^https?:/.test(s.url)" :href="s.url" target="_blank" rel="noreferrer" class="truncate text-sky-600 underline">样本 {{ idx + 1 }}</a>
+                <span v-if="s.capture_method">{{ methodLabels[s.capture_method] || s.capture_method }}</span>
                 <span :class="s.valid ? 'text-emerald-600' : 'text-rose-600'">{{ s.valid ? `${s.width}×${s.height}` : '失败' }}</span>
               </div>
               <div class="mt-0.5 text-[11px] text-slate-400">{{ s.reason }}</div>

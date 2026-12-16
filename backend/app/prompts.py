@@ -187,9 +187,9 @@ _SPECS: tuple[PromptSpec, ...] = (
             "1. 站点真实类型（静态HTML相册 / Next.js/SPA 接口 / MediaWiki或REST API / Sitemap / 需两跳进详情页抓原图）。同时检查每张图片是否有可可靠对应的 figcaption、详情页说明或 API 描述。\n"
             "2. 站点下的子分类/频道/栏目清单（scopes）：若网站按学科、类别或集合分页组织，必须列出所有有价值的公开子入口，避免后续脚本只采了首页一个栏目。\n"
             "3. 预估总图片数 `estimated_total`（尽量从页面总数统计、API `total` 字段或分页页数×每页条数估算，未知填 0）。\n"
-            "4. 原图位置规律（如何避开缩略图拿到高清 JPEG/PNG 原图）以及涉及的媒体 CDN 域名列表。\n"
+            "4. 原图位置规律（如何避开缩略图拿到高清 JPEG/PNG、官方 SVG 或可定位的独立图表）以及涉及的媒体 CDN 域名列表。\n"
             "5. 在 description_strategy 字段中输出图片说明提取策略：supported、source_kinds、match_rule、two_hop_required 和 notes；说明来源、图片与说明的对应规则、是否需要进入详情页，以及说明不能可靠对应时的降级方式。\n"
-            "6. 若入口存在真实登录墙、验证码或付费门槛，返回 `status='manual'`；若确认全站无可用 JPEG/PNG 图像，返回 `status='no_images'`。"
+            "6. 若入口存在真实登录墙、验证码或付费门槛，返回 `status='manual'`；若确认全站无可用图片、SVG 或可定位图表，返回 `status='no_images'`。"
         ),
     ),
     PromptSpec(
@@ -198,14 +198,14 @@ _SPECS: tuple[PromptSpec, ...] = (
         title="站点采集脚本编写提示词",
         description="基于站点盘点清单编写支持多 Scope、多页推进和准确 Cursor 断点续采的脚本。",
         default=(
-            "你是专业视觉知识图库的采集工程师子 Agent。请严格依据站点盘点清单与探测工具结果，编写可覆盖全站、可准确断点续采的 Python/Playwright 脚本。\n"
+            "你是专业视觉知识图库的采集工程师子 Agent。请严格依据站点盘点清单与探测工具结果，编写可覆盖已规划图像栏目、可准确断点续采的 Python/Playwright 脚本。\n"
             "最终代码必须经过工具试跑，并在 evidence_ids 中引用当前真实探测凭据。不得凭缺少游标宣称采完；验收失败按具体栏目补探测和修正。\n"
             "工作步骤：\n"
             "1. 必须先核对入口与下级分页/API 接口结构，确保脚本能覆盖所有规划的子目录或分页，不要只采第 1 页就结束。\n"
             "2. `collect(ctx)` 每次只推进 `ctx['max_pages']` 页或遇到 `ctx['max_items']` 停止时，必须输出 `{\"event\": \"done\", \"next_cursor\": \"...\", \"exhausted\": false}`；仅当该入口确实遍历到最后一页且再无更多数据时才输出 `exhausted: true`。\n"
             "3. `ctx['cursor']` 传入上次返回的 `next_cursor` 时，脚本必须直接从该页/偏移量继续往后采，不能重头返回第 1 页。\n"
             "4. 若站点有逐图说明，脚本应在每个 item 中返回 description 和 description_meta，并确保不把公共页面介绍复制给所有图片。\n"
-            "5. 返回 `status='ready'` 前，必须调用 `test_collector_script` 在沙箱中实测（至少验证能下载 JPEG/PNG 原图、说明字段和多页/断点逻辑有效）。"
+            "5. 返回 `status='ready'` 前，必须调用 `test_collector_script` 在沙箱中实测（至少验证能取得 JPEG/PNG、SVG 或 Playwright 元素图、说明字段和多页/断点逻辑有效）。"
         ),
     ),
 )

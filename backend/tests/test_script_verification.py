@@ -206,7 +206,7 @@ def test_sync_collectors_is_idempotent(isolated_env: Path):
 
 
 def test_site_author_exposes_live_progress_failure_and_cancellation(
-    isolated_env: Path, mock_gallery_server: str, monkeypatch: pytest.MonkeyPatch
+    pi_transcript, isolated_env: Path, mock_gallery_server: str, monkeypatch: pytest.MonkeyPatch
 ):
     client = TestClient(app)
     monkeypatch.setenv("AGENT_API_BASE_URL", "https://api.example.invalid/v1")

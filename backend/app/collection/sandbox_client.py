@@ -186,7 +186,7 @@ def run_script(
     }
     if sandbox_url():
         endpoint = "/script/dry-run" if mode == "trial" else "/script/collect-slice"
-        return _post(endpoint, payload, timeout=timeout_seconds + 30.0)
+        return _post(endpoint, payload, timeout=timeout_seconds + (110.0 if verify_trial_samples else 30.0))
     executor, _ = _runner()
     return executor.run_collection_script(**payload)
 
@@ -212,3 +212,40 @@ def fetch_media(
     job_repo.before_external_call()
     _, probes = _runner()
     return probes.fetch_media(url, headers=headers, cookies=cookies, max_bytes=max_bytes, verify_tls=verify_tls, timeout=timeout)
+
+
+ELEMENT_METHODS = {"element_screenshot", "inline_svg", "browser_download"}
+
+
+def prepare_media(item, blob, mime, *, limit, dims=None, headers=None, cookies="", strict=True):
+    """Normalize fetched media, preserving originals only from trusted renderer inputs."""
+    from sandbox_runner.capture import validate_pixels
+    method = item.get("capture_method")
+    target = None
+    svg = None
+    if method in ELEMENT_METHODS:
+        target = {k: item.get(k) for k in ("capture_method", "selector", "page_url")}
+        target["index"] = item.get("index", 0)
+        if not target["selector"] or not str(target["page_url"]).startswith(("https://", "http://")):
+            raise ValueError("元素采集缺少来源页或 CSS 定位")
+    elif mime == "image/svg+xml":
+        svg = blob
+    elif mime in {"image/png", "image/jpeg"}:
+        if item.get("artifact_b64"):
+            if strict:
+                raise ValueError("请提供可独立核查的图片链接或元素定位")
+            validate_pixels(blob, limit)
+            return blob, {"capture_method": "legacy_file"}, None
+        if strict:
+            validate_pixels(blob, limit)
+        return blob, {"capture_method": "download", "original_mime_type": mime}, None
+    else:
+        raise ValueError(f"不支持的图片类型：{mime}")
+    long, short = dims or (2048, 0)
+    args = dict(target=target, headers=headers or {}, cookies=cookies,
+                limit=limit, long_edge=long, short_edge=short)
+    if not sandbox_url():
+        from sandbox_runner.capture import render
+        return render(svg=svg, **args)
+    data = _post("/media/render", {**args, "svg_b64": base64.b64encode(svg or b"").decode()}, timeout=45)
+    return base64.b64decode(data["content_b64"]), data["capture"], svg or base64.b64decode(data["original"]) or None

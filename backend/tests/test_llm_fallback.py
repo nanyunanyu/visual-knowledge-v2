@@ -197,6 +197,7 @@ def test_connection_and_stream_parse_failures_are_saved(isolated_env: Path, monk
 
 @pytest.mark.parametrize("terminal", ["completed", "incomplete", "disconnect", "timeout"])
 def test_pi_responses_stream_requires_terminal_event(isolated_env, monkeypatch, terminal):
+    monkeypatch.setattr(llm_client.time, "sleep", lambda delay: None)
     output = [
         {"type": "reasoning", "id": "rs_1", "summary": []},
         {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"key":"one"}'},
@@ -234,9 +235,12 @@ def test_pi_responses_stream_requires_terminal_event(isolated_env, monkeypatch, 
         reason = "模型响应流在完成前中断" if terminal == "disconnect" else "读取模型响应超时"
         with pytest.raises(llm_client.ProviderTransportError, match=reason):
             llm_client.responses_request_with_fallback(*args, stream_responses=True, retry_disconnect=True)
-    assert requests == [{**body, "stream": True}]
+    expected = 1 if terminal in {"completed", "incomplete"} else 3
+    assert requests == [{**body, "stream": True}] * expected
     with db_session() as db:
-        row = db.scalars(select(ModelCallLog)).one()
+        rows = db.scalars(select(ModelCallLog)).all()
+        assert len(rows) == expected
+        row = rows[-1]
         assert row.http_status == 200
         assert row.status == {"completed": "succeeded", "incomplete": "incomplete"}.get(terminal, "failed")
         if terminal in {"completed", "incomplete"}:
@@ -273,10 +277,12 @@ def test_pi_responses_stream_preserves_non_streaming_fallback(isolated_env, monk
 
 
 @pytest.mark.parametrize("outcome,calls_expected", [
-    ("recovers", 2), ("recovers_on_last", 6), ("drops_always", 6),
-    ("drops_after_headers", 1), ("times_out", 1), ("too_little_time", 1),
+    ("recovers", 2), ("recovers_on_last", 3), ("drops_always", 3),
+    ("drops_after_headers", 3), ("times_out", 3), ("too_little_time", 1),
 ])
 def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, outcome, calls_expected):
+    delays = []
+    monkeypatch.setattr(llm_client.time, "sleep", delays.append)
     requests = []
     recovers = outcome.startswith("recovers")
 
@@ -336,6 +342,7 @@ def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, ou
         reason = "连接模型服务超时" if outcome == "times_out" else "模型连接中断"
         with pytest.raises(BusinessError, match=f"Pi Agent 执行失败：{reason}"):
             session.run("hello")
+    assert delays == [2, 5][:calls_expected - 1]
     assert len(requests) == calls_expected
     assert {url for url, _ in requests} == {"https://relay.example/v1/responses"}
     assert all(later[1] < earlier[1] for earlier, later in zip(requests, requests[1:]))

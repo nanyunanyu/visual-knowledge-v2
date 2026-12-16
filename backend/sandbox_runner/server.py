@@ -189,3 +189,30 @@ async def fetch_media(payload: FetchMediaRequest, x_sandbox_token: str | None = 
             }
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Media fetch failed: {exc}") from exc
+
+
+class CaptureRequest(BaseModel):
+    svg_b64: str = ""
+    target: dict | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    cookies: str = ""
+    limit: int
+    long_edge: int = 2048
+    short_edge: int = 0
+
+
+@app.post("/media/render")
+async def render_media(payload: CaptureRequest, x_sandbox_token: str | None = Header(default=None)):
+    from .capture import render
+    _require_token(x_sandbox_token)
+    async with _SEMAPHORE:
+        try:
+            args = payload.model_dump()
+            raw = args.pop("svg_b64")
+            png, meta, original = await asyncio.wait_for(asyncio.to_thread(
+                render, **args, svg=base64.b64decode(raw) if raw else None, proxy_url=_proxy_url()
+            ), timeout=42)
+            return {"content_b64": base64.b64encode(png).decode(), "capture": meta,
+                    "original": base64.b64encode(original).decode() if original and not raw else ""}
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"图片渲染失败：{exc}") from exc

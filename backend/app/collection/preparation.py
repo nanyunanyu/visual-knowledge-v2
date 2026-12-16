@@ -16,10 +16,10 @@ from sqlalchemy import select
 
 from .. import config, jobs
 from ..db import db_session, utcnow
-from ..db.models import PreparationReport, Site
+from ..db.models import PreparationReport, Site, SiteAdapter
 from ..errors import BusinessError, PreparationIncomplete
 
-POLICY_VERSION = 2
+POLICY_VERSION = 3
 _current: ContextVar[Preparation | None] = ContextVar("preparation", default=None)
 
 
@@ -99,6 +99,11 @@ class Preparation:
         self.status = "running"
         self.reason = ""
         self.phase = "prepare"
+        self.probe_cache: dict[str, dict] = {}
+        self.candidates: dict[str, str] = {}
+        self.trial_results: list[dict] = []
+        self.resume_report_id = ""
+        self.resume_hint: dict[str, Any] = {}
         self.pi_clients: dict[str, Any] = {}
         attempt = jobs.repository.current_attempt.get()
         self.job_id = attempt[0] if attempt else ""
@@ -113,6 +118,42 @@ class Preparation:
                     id=self.id, site_id=site_id, job_id=self.job_id, data={}
                 )
             )
+        self.persist()
+
+    def save_candidate(self, code: str):
+        from ..sites.adapters import save_adapter_version
+        digest = hashlib.sha256(code.strip().encode()).hexdigest()
+        if digest not in self.candidates:
+            with db_session() as db:
+                previous = db.scalar(select(SiteAdapter).where(
+                    SiteAdapter.site_id == self.site_id, SiteAdapter.script_sha256 == digest,
+                    SiteAdapter.origin == "agent_generated", SiteAdapter.verification_status == "draft",
+                    SiteAdapter.enabled.is_(True), SiteAdapter.manifest_json == self.manifest,
+                    SiteAdapter.id != (self.initial_active_adapter_id or ""),
+                ).order_by(SiteAdapter.version.desc()).limit(1))
+                if previous:
+                    self.candidates[digest] = previous.id
+        if digest not in self.candidates:
+            row = save_adapter_version(self.site_id, script_code=code.strip(), origin="agent_generated",
+                                       strategy_summary="AI 试跑候选", manifest=self.manifest)
+            self.candidates[digest] = row["id"]
+        self.adapter_id = self.candidates[digest]
+        self.persist()
+        return self.adapter_id
+
+    def resume(self, report_id):
+        with db_session() as db:
+            report = db.get(PreparationReport, report_id)
+            if not report or report.site_id != self.site_id or report.status == "running":
+                raise BusinessError(409, "报告不存在、任务尚未结束或站点不匹配")
+            previous = report.data
+            best = next((t["adapter_id"] for t in reversed(previous.get("trial_results", []))
+                         if t.get("valid") and t.get("complete")), report.adapter_id)
+            ad = db.get(SiteAdapter, best) if best else None
+            self.resume_hint = {"manifest": previous.get("manifest"), "missing": previous.get("stop_reason"),
+                                "verification": previous.get("verification", {}).get("issues", []),
+                                "code": ad.script_code if ad and ad.site_id == self.site_id else ""}
+            self.resume_report_id = report_id
         self.persist()
 
     def remaining(self, *, preparing: bool = False) -> float:
@@ -249,6 +290,9 @@ class Preparation:
             "config": self.options,
             "elapsed_seconds": round(time.monotonic() - self.started, 1),
             "budget": self.counts,
+            "phase": self.phase,
+            "trial_results": self.trial_results,
+            "resume_report_id": self.resume_report_id,
             "stage_probes": self.stage_probes,
             "stop_reason": self.reason,
             "receipts": self.receipts,
@@ -400,7 +444,7 @@ def get_report(site_id: str, report_id: str) -> dict[str, Any]:
                     func.count().filter(ModelCallLog.usage_known.is_(False)),
                 ).where(
                     ModelCallLog.job_id == r.job_id,
-                    ModelCallLog.site_id == site_id,
+                    (ModelCallLog.site_id == site_id) | (ModelCallLog.site_id == "") | ModelCallLog.site_id.is_(None),
                     ModelCallLog.started_at >= r.created_at,
                 )
             ).one()

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, File, Query, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -13,6 +13,7 @@ from ..db import db_session
 from ..db.models import Site, SiteAdapter
 from ..errors import BusinessError
 from ..sites import adapters, imports, service
+from ..storage import get_storage
 
 router = APIRouter(prefix="/api/v1")
 
@@ -23,6 +24,7 @@ class DryRunInput(BaseModel):
     scope_key: str = "default"
     cursor: str = ""
     save_if_passed: bool = False
+    manifest: dict = Field(default_factory=dict)
     strategy_summary: str = "在线调试脚本"
 
 
@@ -97,7 +99,7 @@ def save_adapter_draft(site_id: str, payload: adapters.AdapterDraftInput):
 @router.post("/sites/{site_id}/adapters/dry-run")
 def dry_run_script(site_id: str, payload: DryRunInput):
     if payload.save_if_passed:
-        candidate = adapters.save_adapter_version(site_id, script_code=payload.script_code, strategy_summary=payload.strategy_summary, origin="manual_edited")
+        candidate = adapters.save_adapter_version(site_id, script_code=payload.script_code, strategy_summary=payload.strategy_summary, origin="manual_edited", manifest=payload.manifest)
         return JSONResponse(status_code=202, content={**runner.queue_adapter_verification(site_id, candidate["id"], activate_on_pass=True), "adapter_id": candidate["id"], "version": candidate["version"], "verification_status": "draft", "report": None, "activated": False})
     return {
         "report": verifier.dry_run_verify_script(
@@ -105,9 +107,25 @@ def dry_run_script(site_id: str, payload: DryRunInput):
             script_code=payload.script_code,
             entry_url=payload.entry_url or None,
             scope_key=payload.scope_key,
+            manifest=payload.manifest,
             cursor=payload.cursor,
         )
     }
+
+
+@router.get("/sites/{site_id}/adapters/{adapter_id}/samples/{index}")
+def sample_preview(site_id: str, adapter_id: str, index: int):
+    with db_session() as db:
+        adapter = db.get(SiteAdapter, adapter_id)
+        samples = (adapter.verification_report_json or {}).get("sample_checks", []) if adapter and adapter.site_id == site_id else []
+        if not 0 <= index < len(samples) or not samples[index].get("preview_key"):
+            raise BusinessError(404, "没有可用的样图预览")
+        sample = samples[index]
+    try:
+        blob = get_storage(sample.get("preview_backend")).read_bytes(sample["preview_key"])
+    except FileNotFoundError as exc:
+        raise BusinessError(404, "样图预览缺失") from exc
+    return Response(blob, media_type="image/jpeg", headers={"Cache-Control": "private, no-cache"})
 
 
 @router.post("/sites/{site_id}/adapters/{adapter_id}/activate")

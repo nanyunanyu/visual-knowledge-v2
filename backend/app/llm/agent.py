@@ -25,11 +25,16 @@ def object_schema(**properties: dict[str, Any]) -> dict[str, Any]:
 
 
 EXTRACTION_SCHEMA = object_schema(**{k: {"type": "string"} for k in (
+    "id_path", "image_template", "detail_template", "required_path", "capture_method",
     "kind", "items_path", "image_path", "detail_path", "description_path", "next_path", "total_path",
     "items_css", "image_css", "detail_css", "description_css", "next_css", "terminal_css",
 )})
 EVIDENCE_GUIDE = """
 强制探测与验收规则（不受自定义提示词覆盖）：
+- 合格来源优先级：JPEG/PNG 原件、浏览器原始资源、官方 SVG 转 PNG、Playwright 精准元素截图。允许这些方式返回 ready。禁止整页截图或根据文本自行绘图。图片明确的栏目优先，可只规划并提交已核实的部分栏目；未规划栏目留待核查。无需验证全站所有栏目。列表条目有官方图片链接时，脚本只需返回链接，系统负责下载和检查，禁止重复下载或吞掉网络错误。
+- required_path 缺值的记录输出 {"event":"skip","reason":"missing_image","stable_id":"记录ID"}，不得将下载失败混作缺图。
+- JSON 可用 id_path 提取唯一记录 ID，同源 image_template、detail_template 用 {id} 替换，required_path 只用于判断必要图像数据为空，image_path 不可填写结构文本。输出 stable_id 为原 ID 字符串，image_url 和 page_url 必须匹配模板。无名称时 description 为空。仅需小分页（每页 2~5 条）同时用作验收入口，probe_request.url 与 entry_url 一致。
+- 官方外链 SVG 直接输出 image_url，由沙箱自动转高清 PNG，不要使用 local_file。元素采集 extraction.capture_method 取 browser_download（含 Blob 的 img）、inline_svg 或 element_screenshot，items_css 为图表 CSS；脚本 item 同时输出 capture_method、selector=items_css、index（从0）、page_url、image_url=页面地址加 #element-序号、stable_id。系统用 Playwright 重新加载定位并保存该图。其他模式 capture_method 留空。新脚本不得用本地文件代替独立来源。
 - 必须真实调用探测工具；返回 evidence_ids 引用工具签发的当前任务凭据，不能编造编号。
 - 每个栏目返回 structure_key（页面模板+API+分页方式）、evidence_ids（未访问时为空）及 extraction 提取规则。需要POST/API来源时提供 probe_request（url/method/body），普通GET可填写入口URL、GET和空body。
 - extraction 的 kind 为 json 或 html。JSON 用点分隔字段路径 items_path/image_path/detail_path/description_path/next_path/total_path，根数组 items_path 填空；HTML 用 items_css/image_css/detail_css/description_css/next_css，可用 terminal_css 指向明确可见的末页/加载结束标记。无关字段填空字符串。
@@ -186,7 +191,7 @@ class ProbeToolbox:
                 {
                     "type": "function",
                     "name": "test_collector_script",
-                    "description": "Dry-run a candidate Python script defining def collect(ctx): in sandbox and verify sample JPEG/PNG downloads.",
+                    "description": "Dry-run a candidate Python script defining def collect(ctx): in sandbox and verify JPEG/PNG/SVG or Playwright element captures.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -209,6 +214,9 @@ class ProbeToolbox:
         creds_cookies = str(self.credentials.get("cookies") or "")
 
         if name in {"probe_http", "probe_browser"}:
+            cache_key = hashlib.sha256(json.dumps([name, args], sort_keys=True).encode()).hexdigest()
+            if self.ctx and name == "probe_http" and cache_key in self.ctx.probe_cache:
+                return {**self.ctx.probe_cache[cache_key], "cached": True, "probes_remaining": self.ctx.remaining_probes(self.stage)}
             if self.probe_calls >= (self.allowance if self.ctx else self.MAX_PROBES) or self.no_progress >= 3:
                 return {"error": "探测额度已耗尽或连续3次没有新发现，请提交已有证据与缺项"}
             if self.ctx:
@@ -238,16 +246,21 @@ class ProbeToolbox:
                 result["probes_remaining"] = min(
                     self.ctx.remaining_probes(self.stage), self.allowance - self.probe_calls
                 ) if self.no_progress < 3 else 0
+                if name == "probe_http" and str(args.get("method", "GET")).upper() == "GET" and result.get("status") == 200:
+                    self.ctx.probe_cache[cache_key] = result
             return result
 
         if name == "test_collector_script":
-            if self.test_calls >= (self.ctx.options["prepare_trial_limit"] if self.ctx else self.MAX_TESTS):
-                return {"error": f"已达到试跑次数上限（{self.MAX_TESTS} 次），请返回最终脚本结果"}
+            maximum = self.ctx.options["prepare_trial_limit"] if self.ctx else self.MAX_TESTS
+            if (self.ctx.counts["trials"] if self.ctx else self.test_calls) >= maximum:
+                return {"error": f"已达到试跑次数上限（{maximum} 次），请返回最终脚本结果"}
             if self.ctx:
                 self.ctx.consume("trials")
             self.test_calls += 1
             code = str(args.get("script_code") or "")
-            self._emit(f"正在沙盒试跑候选脚本（第 {self.test_calls}/{self.MAX_TESTS} 次）...", "test_collector_script")
+            if self.ctx:
+                self.ctx.save_candidate(code)
+            self._emit(f"正在沙盒试跑候选脚本（第 {self.test_calls}/{maximum} 次）...", "test_collector_script")
             res = sandbox_client.run_script(
                 code,
                 entry_url=str(args.get("entry_url") or self.entry_url),
@@ -263,9 +276,15 @@ class ProbeToolbox:
                 verify_trial_samples=True,
             )
             valid_samples = [c for c in res.get("trial_checks") or [] if c.get("valid")]
+            if self.ctx:
+                from ..db import utcnow
+                self.ctx.trial_results.append({"adapter_id": self.ctx.adapter_id, "valid": len(valid_samples),
+                    "complete": res.get("completion") == "complete", "at": utcnow().isoformat(),
+                    "samples": (res.get("trial_checks") or [])[:5]})
+                self.ctx.persist()
             if valid_samples and res.get("completion") == "complete":
                 self.last_passing_script = code
-                self.tested_hashes.add(hashlib.sha256(code.encode()).hexdigest())
+                self.tested_hashes.add(hashlib.sha256(code.strip().encode()).hexdigest())
             return {
                 "ok": res.get("ok"),
                 "completion": res.get("completion"),
@@ -321,7 +340,34 @@ def run_agent_tool_loop(
         ctx.pi_clients[key] = client
     else:
         client.toolbox = toolbox
-    return client.run(prompt, progress_cb=progress_cb)
+    answer = client.run(prompt, progress_cb=progress_cb)
+    if schema_name not in {"site_manifest", "script_author"} or answer.get("status") != "ready":
+        return answer
+    # Bind references only to successful receipts from this preparation. Never trust
+    # generated UUIDs or promote untested code based on the model's assertion.
+    good = {r["id"]: r for r in ctx.receipts if 200 <= int(r["status"] or 0) < 400}
+    def bind(record, url):
+        refs = [r for r in record.get("evidence_ids", []) if r in good]
+        if not refs:
+            refs = [rid for rid, r in good.items() if url in (r["url"], r.get("final_url"))]
+        record["evidence_ids"] = refs
+
+    bind(answer, toolbox.entry_url)
+    for scope in answer.get("scopes", []):
+        bind(scope, scope.get("entry_url"))
+    if include_test_script:
+        code = str(answer.get("script_code") or "").strip()
+        digest = hashlib.sha256(code.encode()).hexdigest()
+        if code and toolbox.tested_hashes and digest not in toolbox.tested_hashes and ctx.counts["trials"] < ctx.options["prepare_trial_limit"]:
+            first = next(iter(ctx.manifest.get("scopes") or []), {})
+            toolbox.call("test_collector_script", {"entry_url": first.get("entry_url", toolbox.entry_url),
+                         "scope_key": first.get("scope_key", "default"), "max_pages": 1, "script_code": code})
+        if not code or digest not in toolbox.tested_hashes:
+            if code:
+                ctx.save_candidate(code)
+            raise BusinessError(422, "最终代码未完成有效试跑，请用候选脚本续编")
+    ctx.validate_refs(answer.get("evidence_ids") or [])
+    return answer
 
 
 def run_structured_prompt(

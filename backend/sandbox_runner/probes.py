@@ -153,6 +153,8 @@ def _mime_from_header(content_type: str) -> str:
 
 
 def _detect_image_mime(blob: bytes, header_mime: str) -> str:
+    if header_mime == "image/svg+xml" or (header_mime in {"", "text/plain", "application/octet-stream", "application/xml"} and b"<svg" in blob[:512]):
+        return "image/svg+xml"
     if header_mime in IMAGE_TYPES:
         return header_mime
     if blob.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -234,6 +236,14 @@ def probe_http(
         "bytes": len(raw),
         "headers": resp_headers,
     }
+    if mime == "image/svg+xml" and status == 200:
+        from .capture import svg_size
+        try:
+            width, height = svg_size(raw)
+            result["image_info"] = dict(valid=True, width=width, height=height, format="SVG")
+        except Exception as exc:
+            result["image_info"] = dict(valid=False, error=str(exc)[:200])
+        return result
     if mime in IMAGE_TYPES:
         result["image_info"] = inspect_image_bytes(raw)
         return result

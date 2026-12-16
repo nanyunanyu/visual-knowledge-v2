@@ -247,18 +247,25 @@ def run_collection_script(
 
     trial_checks: list[dict[str, Any]] = []
     if mode == "trial" and verify_trial_samples:
-        for item in items[:5]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def sample(item):
             source_url = str(item.get("image_url") or item.get("source_url") or "")
             check: dict[str, Any] = {"image_url": source_url, "valid": False}
             try:
-                if item.get("artifact_b64"):
+                from .capture import render
+                if item.get("capture_method") in {"inline_svg", "element_screenshot", "browser_download"}:
+                    blob, meta, _ = render(target=item, limit=max_image_bytes, headers=headers, cookies=cookies, proxy_url=proxy_url)
+                    check.update(meta)
+                    mime = "image/png"
+                elif item.get("artifact_b64"):
                     blob = base64.b64decode(item["artifact_b64"])
                     mime = "image/png" if blob.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
                 elif source_url:
                     req_headers = item.get("request_headers") if isinstance(item.get("request_headers"), dict) else {}
                     blob, mime, resolved = probes.fetch_media(
                         source_url,
-                        headers=req_headers,
+                        headers={**(headers or {}), **req_headers},
                         cookies=cookies,
                         max_bytes=max_image_bytes,
                         proxy_url=proxy_url,
@@ -266,12 +273,20 @@ def run_collection_script(
                     check["resolved_url"] = resolved
                 else:
                     raise ValueError("条目缺少 image_url 或 local_file")
+                if mime == "image/svg+xml":
+                    blob, meta, _ = render(svg=blob, limit=max_image_bytes)
+                    check.update(meta)
+                    mime = "image/png"
                 if mime not in probes.IMAGE_TYPES:
                     raise ValueError(f"响应类型不是 JPEG/PNG：{mime}")
                 check.update(probes.inspect_image_bytes(blob))
             except Exception as exc:
                 check["error"] = str(exc)
-            trial_checks.append(check)
+            return check
+
+        # Bound slow media downloads separately from the script subprocess.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            trial_checks.extend(pool.map(sample, items[:5]))
 
     completion = "timeout" if timed_out else ("truncated" if any(e.get("kind") in {"item_limit", "event_limit"} for e in errors) else ("error" if errors or returncode != 0 else ("complete" if done else "missing_done")))
     return {

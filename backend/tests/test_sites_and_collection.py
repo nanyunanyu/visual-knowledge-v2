@@ -426,6 +426,12 @@ def test_coverage_guard_marks_suspect_incomplete_and_multi_scope_tracking(isolat
     r1 = jobs.get(q1["job_id"])["result"]
     assert r1["site_status"] == "partial"
 
+    # Newly added scopes require their own verification before any dispatch.
+    with db_session() as db:
+        assert db.get(Site, site_id).needs_coverage_check
+        assert db.query(SiteScope).filter_by(site_id=site_id, scope_key="secondary").one().pages_scanned == 0
+    verified = verify_and_save_script(site_id, script_code=SCOPE_PAGINATED_SCRIPT, strategy_summary="include secondary")
+    assert verified["activated"] and set(verified["report"]["allowed_scope_keys"]) == {"default", "secondary"}
     # Now collect remaining pending scope ("secondary") -> all scopes exhausted -> only 24/500 discovered -> suspect_incomplete!
     q2 = queue_site_collection(site_id, trigger_kind="resume", max_pages=10)
     jobs.execute(q2["job_id"], heartbeat=False)

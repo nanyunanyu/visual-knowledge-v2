@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import re
 from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
+from PIL import Image
 from sqlalchemy import select
+
+from ..storage import get_storage
 
 from .. import config, constants, jobs
 from ..assets import quality as img_quality
@@ -64,7 +68,10 @@ def _check_samples(
             "reason": "",
         }
         try:
-            if item.get("artifact_b64"):
+            if item.get("capture_method") in sandbox_client.ELEMENT_METHODS:
+                blob, mime = b"", ""
+            elif item.get("artifact_b64"):
+                mime = "image/png"
                 blob = base64.b64decode(item["artifact_b64"])
             elif image_url:
                 item_headers = (
@@ -78,16 +85,27 @@ def _check_samples(
                     cookies=creds_cookies,
                     max_bytes=max_bytes,
                 )
-                if mime not in {"image/jpeg", "image/png"}:
-                    raise ValueError(f"非 JPEG/PNG 格式（{mime}）")
             else:
                 raise ValueError("条目缺少 image_url")
+            blob, provenance, _ = sandbox_client.prepare_media(
+                item, blob, mime, limit=max_bytes, dims=dims, headers=creds_headers, cookies=creds_cookies)
+            ev["capture_method"] = provenance["capture_method"]
             chk = img_quality.inspect_image(blob, minimum_resolution=dims)
             if chk.quality in {"reject", "below_resolution"}:
                 raise ValueError(chk.note)
             if chk.sha256 in seen_sha:
                 raise ValueError("与其它样本图片完全重复")
             seen_sha.add(chk.sha256)
+            if preparation.current() and preparation.current().adapter_id:
+                # Keep thumbnails outside the report; never embed originals or signed tokens.
+                with Image.open(io.BytesIO(blob)) as sample:
+                    sample.thumbnail((320, 240))
+                    preview = io.BytesIO()
+                    sample.convert("RGB").save(preview, format="JPEG", quality=86)
+                thumb = preview.getvalue()
+                storage = get_storage()
+                ev["preview_key"] = storage.put_bytes(hashlib.sha256(thumb).hexdigest(), "jpg", thumb)
+                ev["preview_backend"] = storage.backend_name
             ev.update(
                 valid=True,
                 width=chk.width,
@@ -131,7 +149,6 @@ def _scope_targets(
             "entry_url": site.canonical_url or site.entry_url,
             "estimated_items": site.estimated_total,
         }
-    seen = set()
     result = []
     for sc in sorted(targets.values(), key=lambda s: s["scope_key"]):
         try:
@@ -141,9 +158,7 @@ def _scope_targets(
         except ValueError as exc:
             raise BusinessError(422, f"栏目入口无效：{exc}") from exc
         sc["entry_url"] = url
-        if url in seen:
-            continue
-        seen.add(url)
+
         # AI-specified groups are refined with endpoint shape; different APIs cannot collapse.
         from urllib.parse import urlsplit
 
@@ -399,6 +414,17 @@ def _verify_scope(
     source_images = {i["image_url"] for i in source_items if i.get("image_url")}
 
     def matches(src, output):
+        if not src.get("selector") and output.get("capture_method") in sandbox_client.ELEMENT_METHODS:
+            return False
+        if src.get("selector"):
+            return (src["selector"] == output.get("selector") and src["index"] == output.get("index", 0)
+                    and src["page_url"] == output.get("page_url")
+                    and output.get("capture_method") == source["_extraction_rules"].get("capture_method")
+                    and src["image_url"] == output.get("image_url"))
+        if src.get("record_id"):
+            return (src["record_id"] == str(output.get("stable_id")) and
+                    src.get("image_url") == output.get("image_url") and
+                    (not src.get("page_url") or src["page_url"] == output.get("page_url")))
         if src.get("image_url") and src["image_url"] == (
             output.get("image_url") or output.get("source_url")
         ):
@@ -408,6 +434,12 @@ def _verify_scope(
             detail and detail != sc["entry_url"] and output.get("page_url") == detail
         )
 
+    if not any(src.get("selector") for src in source_items) and any(
+            item.get("capture_method") in sandbox_client.ELEMENT_METHODS for item in items):
+        issues.append("元素采集缺少独立的页面定位证据")
+    if any(src.get("record_id") or src.get("selector") for src in source_items):
+        if any(not any(matches(src, item) for src in source_items) for item in items):
+            issues.append("输出条目 ID、定位或原图与来源不符")
     missing = [src for src in source_items if not any(matches(src, i) for i in items)]
     if missing:
         issues.append(
@@ -582,6 +614,11 @@ def _verify_scope(
                     or not 200 <= int(independent.get("status") or 0) < 400
                 ):
                     reason = "缺少续采页面的独立来源证据"
+                elif any(src.get("record_id") or src.get("selector") for src in facts2["items"]) and (
+                    len(facts2["items"]) != len(second_items) or
+                    any(not any(matches(src, i) for i in second_items) for src in facts2["items"])
+                ):
+                    reason = "续采记录 ID 或图片对应关系不符"
                 elif observed2 and not observed2.issubset(output2):
                     reason = "续采条目未覆盖对应来源页面"
                 elif d2.get("exhausted") and (
@@ -624,6 +661,7 @@ def _verify_scope(
         "passed": not issues,
         "issues": list(dict.fromkeys(issues)),
         "completion": first.get("completion"),
+        "skipped_missing": facts.get("skipped_missing", 0),
         "run1_items": len(items),
         "run1_pages": len(pages),
         "run1_exhausted": bool(done.get("exhausted")),
@@ -658,18 +696,20 @@ def dry_run_verify_script(
             raise BusinessError(404, "站点不存在")
         targets = _scope_targets(db, site, manifest)
         fingerprint = target_fingerprint(site, targets)
-    selected, issues = select_scopes(targets, ctx.options)
+    planned = {s["scope_key"] for s in (manifest or {}).get("scopes", []) if s.get("scope_key")}
+    selected, issues = select_scopes([s for s in targets if not planned or s["scope_key"] in planned], ctx.options)
+    warnings = []
+    if full and selected and issues:
+        warnings, issues = issues, []
     if not full:
         issues = []
-        selected = [
-            {
-                "scope_key": scope_key,
-                "label": "指定试跑",
-                "entry_url": entry_url
-                or (targets[0]["entry_url"] if targets else site.entry_url),
-                **({"extraction": targets[0].get("extraction")} if targets else {}),
-            }
-        ]
+        target = next((s for s in targets if s["scope_key"] == scope_key), {})
+        selected = [{
+            **target, "scope_key": scope_key, "label": "指定试跑",
+            "entry_url": entry_url or target.get("entry_url") or site.entry_url,
+        }]
+        if entry_url:
+            selected[0].pop("probe_request", None)
     rows = []
     for sc in selected:
         try:
@@ -710,11 +750,16 @@ def dry_run_verify_script(
         and all(r["passed"] for r in rows)
         and not issues
     )
+    verified = {r["scope_key"]: r["entry_url"] for r in rows if r.get("passed")}
+    passed = passed and len(verified) == len(targets)
     # Preserve old top-level report fields for existing clients, with the multi-scope result authoritative.
     report = {
         **(rows[0] if rows else {}),
         "schema_version": 2,
-        "policy_version": 2,
+        "policy_version": preparation.POLICY_VERSION,
+        "allowed_scope_keys": list(verified),
+        "pending_scope_keys": [s["scope_key"] for s in targets if s["scope_key"] not in verified],
+        "coverage_warnings": warnings,
         "script_sha256": hashlib.sha256(script_code.encode()).hexdigest(),
         "target_fingerprint": fingerprint,
         "full_verification": full,
@@ -727,6 +772,7 @@ def dry_run_verify_script(
         "untested_scopes": [s["scope_key"] for s in targets if s not in selected],
         "verification_status": "verified"
         if passed
+        else "partial" if full and verified and not issues
         else ("suspect" if any(r.get("valid_sample_count") for r in rows) else "draft"),
     }
     ctx.verification = report
@@ -740,9 +786,9 @@ def require_activation(db, site: Site, ad: SiteAdapter) -> None:
     sha = hashlib.sha256(ad.script_code.encode()).hexdigest()
     if (
         not ad.enabled
-        or ad.verification_policy_version != 2
-        or ad.verification_status != "verified"
-        or report.get("policy_version") != 2
+        or ad.verification_policy_version != preparation.POLICY_VERSION
+        or ad.verification_status not in {"verified", "partial"}
+        or report.get("policy_version") != preparation.POLICY_VERSION
         or not report.get("full_verification")
         or report.get("script_sha256") != sha
         or ad.script_sha256 != sha
@@ -751,11 +797,8 @@ def require_activation(db, site: Site, ad: SiteAdapter) -> None:
     targets = _scope_targets(db, site, ad.manifest_json)
     if report.get("target_fingerprint") != target_fingerprint(site, targets):
         raise BusinessError(409, "入口或栏目已变化，请重新验收此版本")
-    if (
-        not report.get("scope_results")
-        or not all(r.get("passed") for r in report["scope_results"])
-        or report.get("issues")
-    ):
+    allowed = {row["scope_key"] for row in report.get("scope_results", []) if row.get("passed")}
+    if not allowed or allowed != set(report.get("allowed_scope_keys", [])) or report.get("issues"):
         raise BusinessError(409, "验收证据不足，不能激活")
     ctx = preparation.current()
     if ctx:
@@ -764,7 +807,37 @@ def require_activation(db, site: Site, ad: SiteAdapter) -> None:
             raise BusinessError(409, "当前活动版本已变化，请重新确认激活")
 
 
-def apply_manifest(db, site: Site, manifest: dict[str, Any]) -> None:
+def eligible(sc: SiteScope, adapter: SiteAdapter) -> bool:
+    allowed = adapter.verified_scopes
+    return sc.status != "skipped" and (allowed is None or allowed.get(sc.scope_key) == sc.entry_url)
+
+
+def activate_verified(db, site: Site, ad: SiteAdapter, *, manual=False) -> bool:
+    require_activation(db, site, ad)
+    report = ad.verification_report_json
+    allowed = set(report["allowed_scope_keys"])
+    current = db.get(SiteAdapter, site.active_adapter_id) if site.active_adapter_id else None
+    scopes = db.scalars(select(SiteScope).where(SiteScope.site_id == site.id)).all()
+    if current and not manual:
+        previous = set(current.verified_scopes) if current.verified_scopes is not None else {s.scope_key for s in scopes if eligible(s, current)}
+        if (not previous or not previous.issubset(allowed)
+                or (ad.verification_status == "partial" and not ad.manifest_json.get("scopes"))):
+            return False
+    targets = _scope_targets(db, site, ad.manifest_json)
+    urls = {s["scope_key"]: s["entry_url"] for s in targets if s["scope_key"] in allowed}
+    for sc in scopes:
+        if sc.scope_key in urls and sc.entry_url != urls[sc.scope_key] and (sc.cursor or sc.pages_scanned):
+            raise BusinessError(409, "栏目入口变化且已有采集进度，请先确认并重置该栏目断点")
+    apply_manifest(db, site, ad.manifest_json, allowed)
+    ad.verified_scopes = urls
+    site.active_adapter_id = ad.id
+    site.collection_status = "script_ready"
+    site.access_block_reason = site.last_error = site.exhaustion_reason = ""
+    site.needs_coverage_check = ad.verification_status == "partial"
+    return True
+
+
+def apply_manifest(db, site: Site, manifest: dict[str, Any], allowed=None) -> None:
     existing = {
         s.scope_key: s
         for s in db.scalars(select(SiteScope).where(SiteScope.site_id == site.id)).all()
@@ -775,6 +848,8 @@ def apply_manifest(db, site: Site, manifest: dict[str, Any]) -> None:
             continue
         url = url_utils.normalized_url(raw["entry_url"], strip_tracking=False)
         if key in existing:
+            if allowed is not None and key not in allowed:
+                continue
             sc = existing[key]
             sc.label = str(raw.get("label") or key)[:200]
             sc.entry_url = url
@@ -818,6 +893,8 @@ def verify_and_save_script(
 
     ctx = preparation.current()
     assert ctx
+    if origin == "agent_generated" and not existing_adapter_id:
+        existing_adapter_id = ctx.candidates.get(hashlib.sha256(script_code.strip().encode()).hexdigest())
     if existing_adapter_id:
         with db_session() as db:
             ad = db.get(SiteAdapter, existing_adapter_id)
@@ -850,21 +927,14 @@ def verify_and_save_script(
         ad = db.get(SiteAdapter, candidate["id"])
         if not site or site.deleted_at is not None or not ad:
             raise BusinessError(404, "站点或候选脚本不存在")
+        ad.strategy_summary = strategy_summary.strip()[:1000] or ad.strategy_summary
         ad.verification_status = status
-        ad.verification_policy_version = 2
+        ad.verification_policy_version = preparation.POLICY_VERSION
         ad.verification_report_json = preparation.compact(report)
         active = False
-        if activate_on_pass and status == "verified":
-            require_activation(db, site, ad)
-            apply_manifest(db, site, ad.manifest_json or {})
-            site.active_adapter_id = ad.id
-            site.collection_status = "script_ready"
-            site.access_block_reason = ""
-            site.last_error = ""
-            site.exhaustion_reason = ""
-            site.needs_coverage_check = False
-            active = True
-        elif status != "verified":
+        if activate_on_pass and status in {"verified", "partial"}:
+            active = activate_verified(db, site, ad)
+        if status != "verified":
             site.needs_coverage_check = True
         site.updated_at = utcnow()
         return {
@@ -874,7 +944,7 @@ def verify_and_save_script(
             "activated": active,
             "report": report,
             "site_status": site.collection_status,
-            "stop_reason": ""
-            if status == "verified"
-            else "候选未通过完整验收，当前版本继续运行",
+            "stop_reason": ("覆盖范围变化，请手动确认切换" if activate_on_pass and not active and status in {"verified", "partial"}
+                            else "部分栏目已通过，其余待核查" if status == "partial"
+                            else "" if status == "verified" else "候选未通过验收，请查看栏目缺项"),
         }

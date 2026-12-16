@@ -48,7 +48,7 @@ class S3BlobStorage:
     def put_bytes(self, sha256: str, ext: str, data: bytes) -> str:
         key = bucket_key(sha256, ext)
         obj_key = self._object_key(key)
-        content_type = "image/png" if ext.lower().lstrip(".") == "png" else "image/jpeg"
+        content_type = {"png": "image/png", "svg": "application/octet-stream"}.get(ext.lower().lstrip("."), "image/jpeg")
         self.client.put_object(Bucket=self.bucket, Key=obj_key, Body=data, ContentType=content_type)
         return key
 

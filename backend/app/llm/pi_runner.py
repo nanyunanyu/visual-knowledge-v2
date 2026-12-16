@@ -1,6 +1,7 @@
 """Versioned WebSocket adapter to the isolated Pi agent process."""
 from __future__ import annotations
 import json
+from contextvars import copy_context
 import os
 import secrets
 import socket
@@ -88,7 +89,7 @@ class PiTaskClient:
         self.job_attempt = job_repo.current_attempt.get()
         self.closed = False
         self.stop_watcher = threading.Event()
-        self.reader = threading.Thread(target=self._read_loop, name="pi-agent-rpc", daemon=True)
+        self.reader = threading.Thread(target=copy_context().run, args=(self._read_loop,), name="pi-agent-rpc", daemon=True)
         self.reader.start()
         self.watcher = threading.Thread(target=self._watch_configuration, name="pi-agent-config", daemon=True)
         self.watcher.start()
@@ -205,16 +206,22 @@ class PiTaskClient:
                 if self.calls > self.max_turns:
                     self._send_reply(frame, error="Pi Agent 超过本轮推理上限")
                     return
-            with usage_context(stage="cache_warm" if warm else self.stage, job_id=ctx.job_id if ctx else "", connection=self.connection):
+            with usage_context(stage="cache_warm" if warm else self.stage, job_id=ctx.job_id if ctx else "", site_id=getattr(ctx, "site_id", ""), connection=self.connection):
                 attempt_token = job_repo.current_attempt.set(self.job_attempt)
                 try:
                     body = p.get("body") or {}
                     timeout = min(180, ctx.remaining(preparing=ctx.phase != "repair") - 0.1) if ctx else 180
                     if timeout <= 0:
                         raise BusinessError(408, "准备任务已达到时间预算，已保留证据、候选和报告")
+                    def on_retry(number):
+                        if ctx:
+                            ctx.check(preparing=ctx.phase != "repair")
+                            ctx.counts["retries"] = ctx.counts.get("retries", 0) + 1
+                            ctx.persist()
+                        self.toolbox._emit(f"模型传输中断，正在重试 {number}/2", "retry")
                     result = llm_client.responses_request_with_fallback(
                         self.base, self.api_key, action, body, timeout=timeout, retry_disconnect=not warm,
-                        stream_responses=not warm,
+                        stream_responses=not warm, on_retry=on_retry,
                     )
                 finally: job_repo.current_attempt.reset(attempt_token)
             u = result.get("usage") or {}
@@ -238,9 +245,11 @@ class PiTaskClient:
         p = frame["payload"]
         try:
             attempt_token = job_repo.current_attempt.set(self.job_attempt)
-            try: job_repo.before_external_call()
-            finally: job_repo.current_attempt.reset(attempt_token)
-            result = self.toolbox.call(str(p.get("name") or ""), p.get("args") if isinstance(p.get("args"), dict) else {})
+            try:
+                job_repo.before_external_call()
+                result = self.toolbox.call(str(p.get("name") or ""), p.get("args") if isinstance(p.get("args"), dict) else {})
+            finally:
+                job_repo.current_attempt.reset(attempt_token)
             self._send_reply(frame, result=result)
         except Exception as exc:
             self._send_reply(frame, error=str(getattr(exc, "detail", exc))[:1000])

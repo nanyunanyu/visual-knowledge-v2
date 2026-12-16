@@ -84,6 +84,13 @@ def adjacent_asset(
     )
 
 
+@router.get("/assets/{asset_id}/original")
+def get_original(asset_id: str):
+    return Response(content=assets_svc.get_svg_original(asset_id), media_type="application/octet-stream",
+                    headers={"Content-Disposition": 'attachment; filename="original.svg"',
+                             "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'"})
+
+
 @router.get("/assets/{asset_id}/image")
 def get_asset_image(asset_id: str):
     blob, mime, fname = assets_svc.get_asset_image_bytes(asset_id)

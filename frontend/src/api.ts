@@ -150,10 +150,10 @@ export interface ScopeVerificationResult {
 }
 export interface PreparationReport {
   id: string; status: string; adapter_id: string | null; job_id: string;
-  schema_version: number; elapsed_seconds: number; stop_reason: string;
+  schema_version: number; elapsed_seconds: number; stop_reason: string; phase?: string;
   config: Record<string, number | string | boolean>; budget: Record<string, number>;
   verification?: { total_scopes: number; selected_scopes: number; verified_scopes?: number;
-    scope_results: ScopeVerificationResult[]; untested_scopes?: string[]; issues?: string[] };
+    scope_results: ScopeVerificationResult[]; pending_scope_keys?: string[]; untested_scopes?: string[]; issues?: string[] };
   receipts: { id: string; stage: string; kind: string; url: string; final_url: string;
     status: number; image_count: number; facts?: { count?: number; error?: string }; error?: string }[];
   usage?: { input_tokens: number | null; output_tokens: number | null; cost: string | null; unknown_calls: number | null };

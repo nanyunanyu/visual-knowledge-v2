@@ -1,6 +1,7 @@
 """Atomic asset ingestion with dual-hash deduplication and optional auto-vision enqueueing."""
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
@@ -108,6 +109,8 @@ def ingest_item_bytes(
     target_context: dict[str, Any],
     auto_process_ai: bool,
     seen_keys: set[str],
+    capture: dict | None = None,
+    original_svg: bytes | None = None,
 ) -> tuple[str, str | None]:
     """Store validated image bytes atomically with file & pixel hash dedup. Returns (outcome, asset_id_or_None)."""
     storage = get_storage()
@@ -166,7 +169,13 @@ def ingest_item_bytes(
         filename = _clean_filename(source_url, check.mime_type, asset_id)
         storage_key = storage.put_bytes(check.sha256, ext, blob)
 
+        provenance = dict(capture or {})
+        if original_svg:
+            digest = hashlib.sha256(original_svg).hexdigest()
+            provenance.update(original_sha256=digest, original_mime_type="image/svg+xml",
+                              original_storage_key=storage.put_bytes(digest, "svg", original_svg))
         asset = Asset(
+            capture=provenance,
             id=asset_id,
             storage_backend=storage.backend_name,
             storage_key=storage_key,

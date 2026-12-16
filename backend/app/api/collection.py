@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import Field
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .. import jobs
@@ -23,9 +23,13 @@ def map_site(site_id: str):
     return runner.queue_site_mapping(site_id)
 
 
+class AuthorInput(BaseModel):
+    resume_report_id: str = Field(default="", max_length=100)
+
+
 @router.post("/sites/{site_id}/author", status_code=202)
-def author_site(site_id: str):
-    return runner.queue_site_authoring(site_id)
+def author_site(site_id: str, payload: AuthorInput | None = None):
+    return runner.queue_site_authoring(site_id, resume_report_id=payload.resume_report_id if payload else "")
 
 
 @router.post("/sites/{site_id}/collect", status_code=202)

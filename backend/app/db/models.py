@@ -119,6 +119,7 @@ class SiteScopePage(Base):
 
 
 class SiteAdapter(Base):
+    verified_scopes: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     __tablename__ = "site_adapters"
     __table_args__ = (UniqueConstraint("site_id", "version", name="uq_site_adapter_version"),)
     id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -202,6 +203,7 @@ class DeliveryBatch(Base):
 
 
 class Asset(Base):
+    capture: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"), nullable=False)
     __tablename__ = "assets"
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     storage_backend: Mapped[str] = mapped_column(Text, default="local", nullable=False)

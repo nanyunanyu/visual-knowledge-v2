@@ -42,7 +42,9 @@ def normalized_url(url: str, *, strip_tracking: bool = True) -> str:
 
 
 def url_key(url: str) -> str:
-    return "url:" + normalized_url(url)
+    fragment = urlsplit(url).fragment
+    suffix = "#" + fragment if re.fullmatch(r"element-\d+", fragment) else ""
+    return "url:" + normalized_url(url) + suffix
 
 
 def url_host(url: str) -> str:

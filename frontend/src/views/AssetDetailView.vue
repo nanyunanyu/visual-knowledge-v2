@@ -1,4 +1,5 @@
 <script setup lang="ts">
+const captureLabels: Record<string,string> = { download: "原图下载", browser_download: "浏览器下载", svg: "SVG 高清转换", inline_svg: "内联 SVG 高清转换", element_screenshot: "Playwright 元素截图", legacy_file: "原脚本本地文件" };
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ArrowLeft, Check, ChevronLeft, ChevronRight, Save, ShieldCheck, Sparkles, X, ZoomIn, ZoomOut } from "lucide-vue-next";
@@ -220,6 +221,12 @@ onUnmounted(() => {
           <strong>原图勘误提示：</strong>{{ asset.image_issue }}
         </div>
 
+        <div class="space-y-1 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
+          <div class="font-medium">采集方式 · {{ captureLabels[asset.capture?.capture_method] || '历史记录' }}</div>
+          <p v-if="asset.capture?.renderer">{{ asset.capture.renderer }} · {{ asset.capture.width }} × {{ asset.capture.height }}</p>
+          <p v-if="asset.capture?.selector" class="break-all">定位 {{ asset.capture.selector }} · 序号 {{ asset.capture.index }}</p>
+          <a v-if="asset.capture?.original_storage_key" class="text-sky-600 hover:underline" :href="'/api/v1/assets/' + asset.id + '/original'" download>下载 SVG 原件</a>
+        </div>
         <SourceContextPanel :context="asset.source_context" :description="asset.raw_description" />
       </div>
 

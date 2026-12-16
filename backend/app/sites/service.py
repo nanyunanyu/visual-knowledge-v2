@@ -13,6 +13,7 @@ from .. import config, constants
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import (
     AssetObservation,
+    PreparationReport,
     CollectionRun,
     Job,
     Site,
@@ -177,6 +178,7 @@ def _adapter_summary(adapter: SiteAdapter | None) -> dict[str, Any] | None:
         "origin": adapter.origin,
         "strategy_summary": adapter.strategy_summary,
         "verification_status": adapter.verification_status,
+        "verified_scopes": adapter.verified_scopes,
         "verification_report": adapter.verification_report_json,
         "enabled": adapter.enabled,
         "disabled_reason": adapter.disabled_reason,
@@ -224,6 +226,7 @@ def _job_summary(job: Job | None) -> dict[str, Any] | None:
         "total": job.total,
         "processed": job.processed,
         "progress": progress,
+        "result": {k: job.result.get(k) for k in ("activated", "verification_status", "stop_reason", "adapter_id")} if isinstance(job.result, dict) else {},
         "error": job.error,
         "created_at": job.created_at.isoformat(),
         "updated_at": job.updated_at.isoformat(),
@@ -463,6 +466,11 @@ def get_site_detail(site_id: str) -> dict[str, Any]:
         data["runs"] = [_run_dict(r) for r in runs]
         data["active_job"] = _job_summary(active_job)
         data["latest_prep_job"] = _job_summary(prep_jobs[0]) if prep_jobs else None
+        report = db.scalar(select(PreparationReport).where(PreparationReport.site_id == site_id)
+                           .order_by(PreparationReport.created_at.desc()).limit(1))
+        if report:
+            data["latest_report"] = {"id": report.id, "job_id": report.job_id, "adapter_id": report.adapter_id,
+                "status": report.status, **{k: report.data.get(k) for k in ("phase", "budget", "trial_results", "stop_reason")}}
         data["prep_jobs"] = [_job_summary(j) for j in prep_jobs]
         data["observation_counts"] = observations
         return data

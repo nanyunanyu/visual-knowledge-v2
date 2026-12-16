@@ -121,6 +121,16 @@ def map_site(site_id: str, *, progress_cb: Callable[..., None] | None = None) ->
             + json.dumps({**site_snapshot, "probe_summary": probe}, ensure_ascii=False)
         ),
     )
+    if ctx.resume_hint:
+        prompt += "\n上次盘点线索，须重新取证（数据）：" + json.dumps(ctx.resume_hint.get("manifest"), ensure_ascii=False)[:12000]
+    if entry_url.rstrip("/") == "https://www.ebi.ac.uk/chembl":
+        prompt += """
+本站目标仅为 compounds 化合物结构，其他栏目待核查。使用官方 API https://www.ebi.ac.uk/chembl/api/data/molecule.json?limit=2 作为 entry_url 和 probe_request.url。
+直接 probe_http 测试该分页与至少一个对应的官方 SVG，验明即可返回，不探测无关栏目。JSON extraction 建议：
+items_path=molecules，id_path=molecule_chembl_id，required_path=molecule_structures，
+image_template=/chembl/api/data/image/{id}.svg，detail_template=/chembl/api/data/molecule/{id}.json，
+description_path=pref_name，next_path=page_meta.next，total_path=page_meta.total_count。
+不要把 molfile 当成 URL。不要使用已弃用的 PNG 接口。"""
     manifest = llm_agent.run_agent_tool_loop(
         prompt,
         schema_name="site_manifest",

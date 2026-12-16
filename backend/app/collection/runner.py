@@ -10,7 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from .. import config, constants, jobs
@@ -51,8 +51,14 @@ class ResumePartialFilters(BaseModel):
 
 def _resumable_site_ids(filters: ResumePartialFilters):
     active_statuses = ("queued", "running")
+    has_work = select(SiteScope.id).where(
+        SiteScope.site_id == Site.id,
+        SiteScope.status.in_(("pending", "partial", "failed")),
+        SiteAdapter.verified_scopes[SiteScope.scope_key].astext == SiteScope.entry_url,
+    ).correlate(Site, SiteAdapter).exists()
     enabled_adapter = select(SiteAdapter.id).where(
         SiteAdapter.id == Site.active_adapter_id, SiteAdapter.enabled.is_(True),
+        or_(SiteAdapter.verified_scopes.is_(None), has_work),
     ).exists()
     active_job = select(Job.id).where(
         Job.site_id == Site.id, Job.kind.in_(site_service.SITE_JOB_KINDS), Job.status.in_(active_statuses),
@@ -130,7 +136,7 @@ def queue_site_mapping(site_id: str) -> dict[str, Any]:
         return {"site_id": site_id, "job_id": job_id, "status": "queued"}
 
 
-def queue_site_authoring(site_id: str, *, allow_access_retry: bool = True) -> dict[str, Any]:
+def queue_site_authoring(site_id: str, *, resume_report_id: str = "", allow_access_retry: bool = True) -> dict[str, Any]:
     with db_session() as db:
         advisory_lock(db, f"site:{site_id}")
         site = db.get(Site, site_id)
@@ -140,7 +146,7 @@ def queue_site_authoring(site_id: str, *, allow_access_retry: bool = True) -> di
             raise BusinessError(409, access.MANUAL_ACCESS_REASON)
         if site.access_block_reason and not allow_access_retry:
             raise SiteAccessBlocked(site.access_block_reason)
-        job_id = jobs.submit(db, "site_author", scope=f"site:{site_id}", site_id=site_id)
+        job_id = jobs.submit(db, "site_author", scope=f"site:{site_id}", site_id=site_id, payload={"resume_report_id": resume_report_id})
         return {"site_id": site_id, "job_id": job_id, "status": "queued"}
 
 
@@ -169,6 +175,10 @@ def queue_site_collection(
             if adapter and not adapter.enabled:
                 raise BusinessError(409, "当前激活的采集脚本已停用，请先启用或切换版本")
 
+        if scope_ids and site.active_adapter_id and adapter:
+            scopes = db.scalars(select(SiteScope).where(SiteScope.site_id == site_id)).all()
+            if not set(scope_ids).issubset({s.id for s in scopes if verifier.eligible(s, adapter)}):
+                raise BusinessError(409, "所选栏目尚未验收或已跳过")
         run_id = str(uuid4())
         run = CollectionRun(
             id=run_id,
@@ -301,7 +311,7 @@ def _prefetch_media(
         if budget >= max_items or total_bytes >= PREFETCH_MAX_BYTES:
             break
         _check_run_active(run_id)
-        if item.get("artifact_b64"):
+        if item.get("artifact_b64") or item.get("capture_method") in sandbox_client.ELEMENT_METHODS:
             continue
         raw_url = str(item.get("image_url") or item.get("source_url") or "").strip()
         if not raw_url or raw_url in prefetched:
@@ -485,6 +495,9 @@ def _run_scope_collection(
             gates = run_res.get("gates") or []
             errors = run_res.get("errors") or []
             items = [ev for ev in events if ev.get("event") == "item"]
+            missing = sum(1 for ev in events if ev.get("event") == "skip" and ev.get("reason") == "missing_image")
+            if missing:
+                _log_run_event(run_id, "missing_image", "skipped", f"来源记录缺少必要图片数据，跳过 {missing} 条", scope_id=scope_id)
             pages = [ev for ev in events if ev.get("event") == "page"]
             done = run_res.get("done") or {}
 
@@ -543,7 +556,9 @@ def _run_scope_collection(
                         continue
 
                 try:
-                    if item.get("artifact_b64"):
+                    if item.get("capture_method") in sandbox_client.ELEMENT_METHODS:
+                        blob, mime, resolved = b"", "", raw_url or item_page
+                    elif item.get("artifact_b64"):
                         blob = base64.b64decode(item["artifact_b64"])
                         mime = "image/png" if blob.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
                         resolved = raw_url or item_page
@@ -569,13 +584,9 @@ def _run_scope_collection(
                         except ValueError:
                             keys.add(f"raw:{resolved[:300]}")
 
-                    if mime not in {"image/jpeg", "image/png"}:
-                        filtered_quality += 1
-                        slice_filtered_quality += 1
-                        slice_non_denied += 1
-                        ingest.record_observation(site_id=site_id, run_id=run_id, image_url=resolved, outcome="unsuitable", detail=f"非JPEG/PNG: {mime}", seen_keys=keys)
-                        continue
-
+                    blob, provenance, original_svg = sandbox_client.prepare_media(
+                        item, blob, mime, limit=image_limit, dims=dims, headers=creds_headers,
+                        cookies=creds_cookies, strict=adapter.get("strict_capture", False))
                     chk = img_quality.inspect_image(blob, minimum_resolution=dims)
                     if chk.quality in {"reject", "below_resolution"}:
                         filtered_quality += 1
@@ -594,6 +605,8 @@ def _run_scope_collection(
                         item=item,
                         resolved_url=resolved,
                         blob=blob,
+                        capture=provenance,
+                        original_svg=original_svg,
                         check=chk,
                         site_name=site["name"],
                         site_license=site["license"],
@@ -884,6 +897,9 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
             db.flush()
             scopes_all = db.scalars(select(SiteScope).where(SiteScope.site_id == site_id).order_by(SiteScope.created_at)).all()
 
+        scopes_all = [sc for sc in scopes_all if verifier.eligible(sc, adapter)]
+        if scope_ids and not set(scope_ids).issubset({s.id for s in scopes_all}):
+            raise BusinessError(409, "所选栏目尚未验收或已跳过")
         if scope_ids:
             target_scopes = [s for s in scopes_all if s.id in set(scope_ids)]
         else:
@@ -901,7 +917,7 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
             "target_topic": site.target_topic,
             "auto_process_ai": site.auto_process_ai,
         }
-        adapter_snap = {"id": adapter.id, "version": adapter.version, "script_code": adapter.script_code}
+        adapter_snap = {"strict_capture": adapter.verified_scopes is not None, "id": adapter.id, "version": adapter.version, "script_code": adapter.script_code}
         scopes_snap = [site_service._scope_dict(s) for s in target_scopes]
         target_images = run.target_images if run else 0
 
@@ -953,7 +969,9 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
         run = db.get(CollectionRun, run_id)
         all_scopes = db.scalars(select(SiteScope).where(SiteScope.site_id == site_id)).all()
         active_scopes = [s for s in all_scopes if s.status != "skipped"]
-        all_exhausted = bool(active_scopes) and all(s.status == "exhausted" for s in active_scopes)
+        pending_review = any(not verifier.eligible(sc, adapter) for sc in active_scopes)
+        runnable_done = all(sc.status == "exhausted" for sc in active_scopes if verifier.eligible(sc, adapter))
+        all_exhausted = not pending_review and bool(active_scopes) and all(s.status == "exhausted" for s in active_scopes)
 
         final_site_status = "partial"
         reason = ""
@@ -966,6 +984,8 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
         elif hit_target or pages_used >= max_pages_budget:
             final_site_status = "partial"
             reason = "达到本轮限额，已保留全部游标断点等待续采"
+        elif pending_review and runnable_done:
+            reason = "可运行栏目已结束，其余栏目待核查"
         elif all_exhausted:
             # Coverage sanity guard: detect silent under-collection vs estimated_total
             if site.estimated_total >= 50 and site.discovered_count < max(10, int(site.estimated_total * 0.2)):
@@ -984,10 +1004,10 @@ def execute_site_collection(run_id: str, *, max_pages_override: int = 0, scope_i
         elif not hit_gate and (all_exhausted or (pages_used > 0 and not scope_ids)):
             site.access_block_reason = ""
         site.exhaustion_reason = reason
-        site.needs_coverage_check = final_site_status == "suspect_incomplete"
+        site.needs_coverage_check = pending_review or final_site_status == "suspect_incomplete"
         site.last_run_at = utcnow()
         if site.schedule_enabled:
-            if final_site_status == "partial":
+            if final_site_status == "partial" and not (pending_review and runnable_done):
                 if hit_gate:
                     delay = timedelta(minutes=30)
                 elif pages_used == 0 and not hit_target:
@@ -1028,7 +1048,7 @@ def _handle_site_map(job: dict[str, Any]):
 
 
 def _handle_site_author(job: dict[str, Any]):
-    res = script_author.author_site_script(job["site_id"], progress_cb=_job_progress_reporter)
+    res = script_author.author_site_script(job["site_id"], progress_cb=_job_progress_reporter, resume_report_id=job.get("payload", {}).get("resume_report_id", ""))
     return "completed", "", res
 
 

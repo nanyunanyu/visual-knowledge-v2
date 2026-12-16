@@ -13,7 +13,7 @@ _LINK_UNSUPPORTED = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS}
 
 def bucket_key(sha256: str, ext: str) -> str:
     clean_ext = ext.lower().lstrip(".")
-    if clean_ext not in {"jpg", "jpeg", "png"}:
+    if clean_ext not in {"jpg", "jpeg", "png", "svg"}:
         clean_ext = "jpg"
     return f"buckets/{sha256[:2]}/{sha256[2:4]}/{sha256}.{clean_ext}"
 

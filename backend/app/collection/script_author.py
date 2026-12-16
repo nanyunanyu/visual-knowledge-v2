@@ -22,7 +22,7 @@ CONTRACT_GUIDE = """
 3. 允许标准库（urllib, json, re, html, time, pathlib）或 httpx, bs4, lxml, playwright.sync_api。禁止连接内网或本地数据库。每次翻页/请求间隔 0.2~0.5 秒。
 4. 合法输出事件：
    - 翻页事件：`{"event": "page", "url": "...", "cursor": "..."}`；POST分页还需提供 `request_method: "POST"` 与 `request_body`（实际JSON或表单请求体，供独立验收）。
-   - 条目事件：`{"event": "item", "image_url": "...", "page_url": "...", "stable_id": "...", "title": "...", "description": "...", "description_meta": {"source_kind": "figcaption|detail_page|api|alt|item_text", "source_url": "...", "match_method": "same_figure|same_detail|same_api_record|same_item|same_image", "confidence": "high|medium|low"}, "license": "...", "attribution": "...", "request_headers": {"Referer": "..."}}`（若通过 Playwright/签名落盘本地图，写入 `Path(ctx["artifacts_dir"]) / "xxx.png"` 并附加 `"local_file": "xxx.png"`）。
+   - 条目事件：`{"event": "item", "image_url": "...", "page_url": "...", "stable_id": "...", "title": "...", "description": "...", "description_meta": {"source_kind": "figcaption|detail_page|api|alt|item_text", "source_url": "...", "match_method": "same_figure|same_detail|same_api_record|same_item|same_image", "confidence": "high|medium|low"}, "license": "...", "attribution": "...", "request_headers": {"Referer": "..."}}`（使用受托浏览器元素模式时附加 capture_method、selector、index）。
    - 受阻事件：`{"event": "gate", "reason": "login|captcha|paywall", "message": "..."}`
    - 结束事件：`{"event": "done", "next_cursor": "...", "exhausted": true/false}`
 5. 图片说明语义：若网站存在逐图图注、详情页说明或 API 描述，必须按图片 ID、详情页或同一条目建立对应关系；不能把整页公共介绍复制到每张图片。说明无法可靠对应时省略 `description` 或将 `confidence` 设为 `low`。
@@ -40,7 +40,7 @@ def _require_authorable(ctx: preparation.Preparation, result: dict[str, Any], *,
         raise SiteAccessBlocked(access_gate_message(result.get("notes")))
     if status == "no_images":
         notes = str(result.get("notes") or "").strip()
-        raise BusinessError(409, f"站点未发现可用 JPEG/PNG 图像：{notes or '无可用图片'}")
+        raise BusinessError(409, f"站点未发现可用图片：{notes or '无可用图片'}")
 
 
 @preparation.prepared
@@ -48,10 +48,13 @@ def author_site_script(
     site_id: str,
     *,
     manifest: dict[str, Any] | None = None,
+    resume_report_id: str = "",
     progress_cb: Callable[..., None] | None = None,
 ) -> dict[str, Any]:
     ctx = preparation.current()
     assert ctx
+    if resume_report_id:
+        ctx.resume(resume_report_id)
     # A prior manifest is a hint; only receipts obtained in this session satisfy the gate.
     if not manifest or manifest is not ctx.manifest:
         mapped = mapper.map_site(site_id, progress_cb=progress_cb)
@@ -61,6 +64,7 @@ def author_site_script(
         if mapped.get("status") == "blocked":
             _require_authorable(ctx, manifest, stage="mapping")
             raise BusinessError(409, "站点盘点未完成，已保留探测报告")
+    ctx.manifest = manifest
     ctx.phase = "authoring"
     if progress_cb:
         progress_cb("prepare", "正在准备站点盘点上下文与凭据...", 0, ctx.options["prepare_turns_per_loop"], None)
@@ -78,6 +82,7 @@ def author_site_script(
         entry_url = (scopes[0].entry_url if scopes else (site.canonical_url or site.entry_url)).strip()
         context_payload = {
             "name": site.name,
+            "previous_attempt_reference_only": ctx.resume_hint,
             "entry_url": entry_url,
             "estimated_total": site.estimated_total,
             "disciplines": site.disciplines,
@@ -86,6 +91,9 @@ def author_site_script(
             "sample_scopes": [{"scope_key": s.scope_key, "label": s.label, "entry_url": s.entry_url} for s in scopes[:10]],
         }
 
+    if manifest.get("scopes"):
+        entry_url = manifest["scopes"][0]["entry_url"]
+        context_payload["entry_url"] = entry_url
     creds = config.site_credentials(site_id)
     toolbox = llm_agent.ProbeToolbox(entry_url=entry_url, credentials=creds, progress_cb=progress_cb, stage="authoring")
     prompt = prompts.render_prompt(
@@ -97,6 +105,7 @@ def author_site_script(
         ),
     )
 
+    prompt += "\n仅编写 manifest.scopes 中的栏目。使用其 entry_url 和分页大小，API 的下一页相对路径以 urljoin 拼接。请使用 httpx，外网较慢请设置 timeout=45 秒、follow_redirects=True、遵守环境代理，页面有数据就 yield page 和 item，名缺失时 description 留空。沙箱仅试跑 1 页即可，系统随后独立验证断点。"
     answer = llm_agent.run_agent_tool_loop(
         prompt,
         schema_name="script_author",
@@ -109,6 +118,12 @@ def author_site_script(
         stage="authoring",
     )
 
+    if answer.get("status") == "incomplete" and answer.get("script_code"):
+        try:
+            ctx.save_candidate(str(answer["script_code"]))
+        except BusinessError as error:
+            if error.status_code != 422:
+                raise
     _require_authorable(ctx, answer)
 
     code = str(answer.get("script_code") or "").strip()
@@ -121,7 +136,7 @@ def author_site_script(
         site_id, script_code=code, strategy_summary=summary, origin="agent_generated",
         manifest=manifest, activate_on_pass=True, progress_cb=progress_cb,
     )
-    while verification["verification_status"] != "verified" and ctx.counts["repairs"] < ctx.options["prepare_max_repairs"]:
+    while verification["verification_status"] not in {"verified", "partial"} and ctx.counts["repairs"] < ctx.options["prepare_max_repairs"]:
         try:
             ctx.consume("repairs")
             ctx.phase = "repair"

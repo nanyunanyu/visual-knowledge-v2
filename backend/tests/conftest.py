@@ -80,3 +80,39 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
         with admin_engine.connect() as conn:
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         admin_engine.dispose()
+
+
+@pytest.fixture
+def pi_transcript(monkeypatch):
+    """Play provider fixtures through real preparation tools without a live Pi daemon."""
+    import json
+    from app.collection import preparation
+    from app.llm import client, pi_runner
+
+    class Transcript:
+        def __init__(self, *, stage, toolbox, schema_name, max_turns, **kwargs):
+            self.stage, self.toolbox = stage, toolbox
+            self.name, self.limit = schema_name, max_turns
+
+        def close(self):
+            pass
+
+        def run(self, prompt, progress_cb=None):
+            history = []
+            for turn in range(1, self.limit + 1):
+                preparation.current().consume("turns", stage=self.stage)
+                if progress_cb:
+                    progress_cb(self.stage, f"第 {turn}/{self.limit} 轮，试跑 {self.toolbox.test_calls} 次",
+                                turn, self.limit, {})
+                response = client.responses_request_with_fallback(
+                    "https://api.example.invalid/v1", "test-key", self.name,
+                    {"text": {"format": {"name": self.name}}, "input": history},
+                )
+                for event in response["output"]:
+                    if event["type"] == "message":
+                        return json.loads(event["content"][0]["text"])
+                    result = self.toolbox.call(event["name"], json.loads(event["arguments"]))
+                    history.append({"type": "function_call_output", "output": json.dumps(result)})
+            raise AssertionError("transcript exhausted")
+
+    monkeypatch.setattr(pi_runner, "PiTaskClient", Transcript)

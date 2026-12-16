@@ -185,7 +185,7 @@ def test_legacy_revalidation_does_not_switch_or_reset_cursors(
 
 
 def test_receipt_forgery_and_early_ai_final_are_rejected(
-    isolated_env, mock_gallery_server, monkeypatch
+    isolated_env, mock_gallery_server, monkeypatch, pi_transcript
 ):
     site = site_at(mock_gallery_server)
     monkeypatch.setenv("AGENT_API_KEY", "test-key")
@@ -231,16 +231,17 @@ def test_receipt_forgery_and_early_ai_final_are_rejected(
             max_turns=2,
         )
 
-    with pytest.raises(BusinessError, match="轮次超过上限"):
+    with pytest.raises(BusinessError, match="未完成有效试跑"):
         attempt(site["id"])
     with db_session() as db:
         report = db.query(PreparationReport).filter_by(site_id=site["id"]).one()
-        assert report.status == "failed" and report.data["budget"]["turns"] == 2
+        assert report.status == "failed" and report.data["budget"]["turns"] == 1
+        assert report.adapter_id is not None
         assert db.get(Site, site["id"]).active_adapter_id is None
 
 
 def test_site_mapping_binds_forged_evidence_ids_to_probe_receipts(
-    isolated_env, mock_gallery_server, monkeypatch
+    isolated_env, mock_gallery_server, monkeypatch, pi_transcript
 ):
     site = site_at(mock_gallery_server)
     monkeypatch.setenv("AGENT_API_KEY", "test-key")
@@ -320,7 +321,7 @@ def test_site_mapping_binds_forged_evidence_ids_to_probe_receipts(
 
 
 def test_script_author_binds_missing_model_evidence_to_real_probe_receipts(
-    isolated_env, mock_gallery_server, monkeypatch
+    isolated_env, mock_gallery_server, monkeypatch, pi_transcript
 ):
     site = site_at(mock_gallery_server)
     monkeypatch.setenv("AGENT_API_KEY", "test-key")

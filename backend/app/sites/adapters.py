@@ -105,9 +105,7 @@ def activate_adapter(site_id: str, adapter_id: str) -> dict[str, Any]:
         ad = db.get(SiteAdapter, adapter_id)
         if not site or site.deleted_at is not None or not ad or ad.site_id != site_id:
             raise BusinessError(404, "站点或脚本版本不存在")
-        verifier.require_activation(db, site, ad)
-        verifier.apply_manifest(db, site, ad.manifest_json)
-        site.active_adapter_id = ad.id
+        verifier.activate_verified(db, site, ad, manual=True)
         if site.collection_status in {"discovered", "mapped"}:
             site.collection_status = "script_ready"
         site.updated_at = utcnow()

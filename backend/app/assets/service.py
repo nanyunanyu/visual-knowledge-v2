@@ -176,6 +176,7 @@ def get_asset_detail(asset_id: str) -> dict[str, Any]:
         events = db.scalars(select(AssetEvent).where(AssetEvent.asset_id == asset_id).order_by(AssetEvent.id.desc()).limit(30)).all()
         source_context = db.get(AssetSourceContext, asset_id)
         data = _serialize_row(asset, ann, source_context)
+        data["capture"] = asset.capture or {}
         data["events"] = [{"action": e.action, "detail": e.detail, "created_at": e.created_at.isoformat()} for e in events]
         return data
 
@@ -213,6 +214,19 @@ def adjacent_asset(asset_id: str, filters: AssetFilters) -> dict[str, Any]:
             "index": (before_cnt + 1) if included else None,
             "total": total,
         }
+
+
+def get_svg_original(asset_id: str) -> bytes:
+    with db_session() as db:
+        asset = db.get(Asset, asset_id)
+        key = (asset.capture or {}).get("original_storage_key") if asset else None
+        backend = asset.storage_backend if asset else None
+        if not key or not key.endswith(".svg"):
+            raise BusinessError(404, "未保存 SVG 原件")
+    try:
+        return get_storage(backend).read_bytes(key)
+    except FileNotFoundError as exc:
+        raise BusinessError(404, "SVG 原件缺失") from exc
 
 
 def get_asset_image_bytes(asset_id: str) -> tuple[bytes, str, str]:

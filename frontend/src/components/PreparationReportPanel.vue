@@ -8,6 +8,7 @@ const selected = ref("");
 const report = ref<PreparationReport | null>(null);
 const loading = ref(false);
 let revision = 0;
+const phases: Record<string, string> = {prepare: "准备", mapping: "结构盘点", authoring: "编写脚本", verification: "独立验收", repair: "修正脚本"};
 const labels: Record<string, string> = { running: "进行中", mapped: "候选盘点已保存", passed: "验收通过", candidate: "候选待处理", failed: "失败", timeout: "达到时限", cancelled: "已取消", interrupted: "任务中断", blocked: "受阻" };
 
 async function loadReport() {
@@ -47,10 +48,12 @@ watch(() => [props.siteId, props.refreshKey], () => { void load(); }, { immediat
         <span>{{ labels[report.status] || report.status }}</span>
         <span>已耗时 {{ Math.round(report.elapsed_seconds || 0) }} 秒 / {{ report.config?.prepare_timeout_minutes || '—' }} 分钟</span>
         <span>探测 {{ report.budget?.probes || 0 }} / {{ report.config?.prepare_probe_limit || '—' }}</span>
-        <span>推理 {{ report.budget?.turns || 0 }} 轮 · 试跑 {{ report.budget?.trials || 0 }} 次 · 修正 {{ report.budget?.repairs || 0 }} 次</span>
+        <span>推理 {{ report.budget?.turns || 0 }} 轮 · 试跑 {{ report.budget?.trials || 0 }} 次 · 修正 {{ report.budget?.repairs || 0 }} 次 · 模型重试 {{ report.budget?.retries || 0 }} 次</span>
       </div>
-      <p v-if="report.stop_reason" class="break-all rounded-lg bg-amber-50 p-3 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">{{ report.stop_reason }}</p>
-      <p class="text-slate-500">当前报告对应{{ report.adapter_id ? '候选/复验版本' : '盘点任务' }}；活动版本以站点标记为准。代表栏目验收不能证明全站已采完。</p>
+      <details v-if="report.stop_reason" class="break-all rounded-lg bg-amber-50 p-3 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200"><summary class="cursor-pointer">{{ report.stop_reason.slice(0, 72) }}</summary>{{ report.stop_reason }}</details>
+      <p v-if="report.phase" class="text-slate-500">最近阶段 · {{ phases[report.phase] || report.phase }}</p>
+      <p v-if="report.verification?.pending_scope_keys?.length" class="break-all text-amber-700 dark:text-amber-300">待核查栏目 {{ report.verification.pending_scope_keys.join("、") }}</p>
+      <p class="text-slate-500">{{ report.adapter_id ? '已保存候选或复验版本' : '当前报告尚未关联脚本版本' }}；活动版本以站点标记为准。代表栏目验收不能证明全站已采完。</p>
       <div v-if="report.verification?.scope_results" class="space-y-2">
         <div class="font-medium">发现 {{ report.verification.total_scopes || 0 }} 个有效栏目 · 计划验收 {{ report.verification.selected_scopes || 0 }} 个 · 已通过 {{ report.verification.verified_scopes || 0 }} 个</div>
         <p v-if="report.verification.untested_scopes?.length" class="break-all text-slate-500">未抽验栏目：{{ report.verification.untested_scopes.join('、') }}</p>

@@ -18,7 +18,7 @@ const failure = computed(() => {
 <template>
   <div class="min-w-0 text-xs text-slate-500 dark:text-slate-400">
     <template v-if="active">
-      <div class="flex items-center gap-1.5 font-medium text-indigo-600 dark:text-indigo-300">
+      <div class="flex items-center gap-1.5 font-medium text-sky-700 dark:text-sky-300">
         <Loader2 class="h-3.5 w-3.5 shrink-0 animate-spin" />
         <span>{{ SITE_JOB_KIND_META[active.kind]?.label || active.kind }} · {{ JOB_STATUS_META[active.status]?.label || active.status }}</span>
         <span v-if="active.total > 0" class="tabular-nums">{{ active.processed }}/{{ active.total }}</span>

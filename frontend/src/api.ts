@@ -5,7 +5,7 @@ export type Data = Record<string, any>;
 
 export const SITE_STATUS_META: Record<string, { label: string; tone: string }> = {
   discovered: { label: "待盘点", tone: "slate" },
-  mapped: { label: "待编脚本", tone: "indigo" },
+  mapped: { label: "待编脚本", tone: "slate" },
   script_ready: { label: "脚本就绪", tone: "sky" },
   collecting: { label: "采集中", tone: "amber" },
   partial: { label: "断点待续采", tone: "orange" },
@@ -50,9 +50,9 @@ export const AUDIT_STATUS_META: Record<string, { label: string; tone: string }> 
 };
 
 export const SITE_JOB_KIND_META: Record<string, { label: string; tone: string }> = {
-  site_map: { label: "AI 结构盘点", tone: "indigo" },
+  site_map: { label: "AI 结构盘点", tone: "sky" },
   site_author: { label: "AI 编写脚本", tone: "sky" },
-  site_verify: { label: "采集器复验", tone: "indigo" },
+  site_verify: { label: "采集器复验", tone: "sky" },
   site_collect: { label: "站点采集", tone: "amber" },
 };
 

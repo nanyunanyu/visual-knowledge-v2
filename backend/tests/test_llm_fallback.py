@@ -195,6 +195,83 @@ def test_connection_and_stream_parse_failures_are_saved(isolated_env: Path, monk
     assert "可用文本内容" in rows[1].error_detail
 
 
+@pytest.mark.parametrize("terminal", ["completed", "incomplete", "disconnect", "timeout"])
+def test_pi_responses_stream_requires_terminal_event(isolated_env, monkeypatch, terminal):
+    output = [
+        {"type": "reasoning", "id": "rs_1", "summary": []},
+        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"key":"one"}'},
+    ]
+    usage = {"input_tokens": 10, "output_tokens": 5}
+
+    class StreamResponse(_FakeHTTPResponse):
+        def read(self):
+            pytest.fail("Pi should consume SSE incrementally")
+
+        def __iter__(self):
+            yield b'data: {"type":"response.output_text.delta","delta":"partial"}\n'
+            yield b"\n"
+            if terminal == "timeout":
+                raise TimeoutError()
+            if terminal == "disconnect":
+                return
+            event = {"type": f"response.{terminal}", "response": {"output": output, "usage": usage}}
+            yield f"data: {json.dumps(event)}\n".encode()
+            pytest.fail("Pi should stop reading at the terminal event")
+
+    requests = []
+
+    def open_url(req, timeout):
+        requests.append(json.loads(req.data))
+        return StreamResponse(b"", content_type="text/event-stream")
+
+    monkeypatch.setattr(llm_client, "_open_url", open_url)
+    body = {"model": "stream-test", "input": "hello"}
+    args = ("https://relay.example/v1", "test-key", "Pi Agent stream test", body)
+    if terminal in {"completed", "incomplete"}:
+        result = llm_client.responses_request_with_fallback(*args, stream_responses=True, retry_disconnect=True)
+        assert result == {"status": terminal, "output": output, "usage": usage}
+    else:
+        reason = "模型响应流在完成前中断" if terminal == "disconnect" else "读取模型响应超时"
+        with pytest.raises(llm_client.ProviderTransportError, match=reason):
+            llm_client.responses_request_with_fallback(*args, stream_responses=True, retry_disconnect=True)
+    assert requests == [{**body, "stream": True}]
+    with db_session() as db:
+        row = db.scalars(select(ModelCallLog)).one()
+        assert row.http_status == 200
+        assert row.status == {"completed": "succeeded", "incomplete": "incomplete"}.get(terminal, "failed")
+        if terminal in {"completed", "incomplete"}:
+            assert row.usage_known and (row.input_tokens, row.output_tokens) == (10, 5)
+            bill = db.scalars(select(ModelUsage)).one()
+            assert bill.usage_known and (bill.input_tokens, bill.output_tokens) == (10, 5)
+
+
+@pytest.mark.parametrize("code,error,endpoint", [
+    (400, "unknown parameter: 'stream'", "/responses"),
+    (404, "unknown endpoint", "/chat/completions"),
+])
+def test_pi_responses_stream_preserves_non_streaming_fallback(isolated_env, monkeypatch, code, error, endpoint):
+    seen = []
+
+    def open_url(req, timeout):
+        seen.append((req.full_url, json.loads(req.data)))
+        if len(seen) == 1:
+            raise _http_error(req.full_url, code, error)
+        if endpoint == "/chat/completions":
+            return _FakeHTTPResponse(b'{"choices":[{"message":{"content":"ready"}}]}')
+        return _FakeHTTPResponse(b'{"output":[{"type":"message","content":[{"type":"output_text","text":"ready"}]}]}')
+
+    monkeypatch.setattr(llm_client, "_open_url", open_url)
+    base = "https://relay.example/v1"
+    result = llm_client.responses_request_with_fallback(
+        base, "test-key", "Pi Agent stream fallback test", {"model": "stream-fallback-test", "input": "hello"},
+        stream_responses=True, retry_disconnect=True,
+    )
+    assert llm_client.response_answer(result) == "ready"
+    assert [url for url, _ in seen] == [base + "/responses", base + endpoint]
+    assert seen[0][1]["stream"] is True
+    assert not seen[1][1].get("stream")
+
+
 @pytest.mark.parametrize("outcome,calls_expected", [
     ("recovers", 2), ("recovers_on_last", 6), ("drops_always", 6),
     ("drops_after_headers", 1), ("times_out", 1), ("too_little_time", 1),
@@ -208,6 +285,7 @@ def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, ou
             raise ssl.SSLEOFError("body interrupted")
 
     def open_url(req, timeout):
+        assert json.loads(req.data)["stream"] is True
         requests.append((req.full_url, timeout))
         if outcome == "times_out":
             raise TimeoutError()

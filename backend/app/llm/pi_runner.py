@@ -214,6 +214,7 @@ class PiTaskClient:
                         raise BusinessError(408, "准备任务已达到时间预算，已保留证据、候选和报告")
                     result = llm_client.responses_request_with_fallback(
                         self.base, self.api_key, action, body, timeout=timeout, retry_disconnect=not warm,
+                        stream_responses=not warm,
                     )
                 finally: job_repo.current_attempt.reset(attempt_token)
             u = result.get("usage") or {}

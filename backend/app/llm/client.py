@@ -8,7 +8,7 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from hashlib import sha256
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
@@ -30,6 +30,11 @@ _DISCONNECT_RETRY_DELAY = 0.5
 
 _UNSUPPORTED_RESPONSES_RE = re.compile(
     r"(?:not\s+implemented|unimplemented|does\s+not\s+support\s+responses|unsupported\s+endpoint|unknown\s+endpoint|invalid\s+url|no\s+route|messages\s+is\s+required)",
+    re.I,
+)
+_UNSUPPORTED_STREAM_RE = re.compile(
+    r"(?:\bstream(?:ing)?\b.{0,40}(?:not supported|unsupported|not allowed)|"
+    r"(?:unknown|unsupported|unrecognized)\s+(?:field|parameter)\s*[:=]?\s*['\"]?stream\b)",
     re.I,
 )
 _OPTIONAL_CHAT_STRIP_FIELDS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -105,7 +110,7 @@ def _provider_conn_error(action: str, exc: OSError, *, before_response: bool) ->
     if isinstance(reason, ssl.SSLCertVerificationError):
         detail = "TLS 证书验证失败"
     elif isinstance(reason, (TimeoutError, socket.timeout)):
-        detail = "连接模型服务超时"
+        detail = "连接模型服务超时（收到响应头前）" if before_response else "读取模型响应超时（已收到响应头）"
     elif isinstance(reason, socket.gaierror):
         detail = "无法解析模型服务域名"
     elif connection_dropped(reason):
@@ -177,14 +182,18 @@ def _completion_from_stream(raw: str, action: str) -> dict[str, Any]:
     return {"choices": [{"message": {"content": text}}], "usage": usage or {}}
 
 
-def _response_from_stream(raw: str, action: str) -> dict[str, Any]:
+def _response_from_stream(
+    lines: Iterable[str], action: str, *, require_terminal: bool = False, deadline: float | None = None,
+) -> dict[str, Any]:
     completed = None
     output: list[Any] = []
     text: list[str] = []
     reasoning: list[str] = []
     usage = None
     saw_event = False
-    for line in raw.splitlines():
+    for line in lines:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Responses stream exceeded its deadline")
         line = line.strip()
         if not line.startswith("data:"):
             continue
@@ -202,14 +211,21 @@ def _response_from_stream(raw: str, action: str) -> dict[str, Any]:
             raise BusinessError(502, f"{action}失败：{err.get('message') or '模型流返回错误'}")
         saw_event = True
         kind = event.get("type")
-        if kind == "response.completed" and isinstance(event.get("response"), dict):
+        if isinstance(event.get("response"), dict) and (
+            kind == "response.completed" or (require_terminal and kind == "response.incomplete")
+        ):
             completed = event["response"]
+            if require_terminal:
+                return {**completed, "status": kind.removeprefix("response.")}
         elif kind == "response.failed" and isinstance(event.get("response"), dict):
             err = event["response"].get("error") or {}
             raise BusinessError(502, f"{action}失败：{err.get('message') or '模型返回失败'}")
         elif kind == "error":
             err = event.get("error") if isinstance(event.get("error"), dict) else event
             raise BusinessError(502, f"{action}失败：{err.get('message') or '模型流返回错误'}")
+        elif require_terminal:
+            # A partial model turn must never be passed to Pi as a tool call or final answer.
+            continue
         elif kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
             text.append(event["delta"])
         elif kind == "response.reasoning_summary_text.delta" and isinstance(event.get("delta"), str):
@@ -220,6 +236,8 @@ def _response_from_stream(raw: str, action: str) -> dict[str, Any]:
             usage = event["usage"]
     if completed is not None:
         return completed
+    if require_terminal:
+        raise ProviderTransportError(action, "模型响应流在完成前中断")
     if output or text or reasoning:
         merged_output = list(output)
         joined = "".join(text).strip()
@@ -287,7 +305,10 @@ def normalized_usage(usage: Any) -> dict[str, int]:
 
 
 @model_call_chain()
-def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] | None = None, *, timeout: float = 120) -> dict[str, Any]:
+def provider_request(
+    url: str, api_key: str, action: str, body: dict[str, Any] | None = None,
+    *, timeout: float = 120, require_response_event: bool = False,
+) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json, text/event-stream"}
     data = None
     if body is not None:
@@ -300,6 +321,7 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
     started = time.monotonic()
     raw = ""
     parsed: dict[str, Any] = {}
+    streamed_response = False
     http_status = None
     try:
         try:
@@ -309,7 +331,14 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
             with _open_url(req, timeout) as resp:
                 http_status = getattr(resp, "status", 200)
                 ctype = (resp.headers.get("Content-Type") or "").lower()
-                raw = resp.read().decode("utf-8", errors="replace")
+                if require_response_event and "text/event-stream" in ctype:
+                    parsed = _response_from_stream(
+                        (line.decode("utf-8", errors="replace") for line in resp),
+                        action, require_terminal=True, deadline=started + timeout,
+                    )
+                    streamed_response = True
+                else:
+                    raw = resp.read().decode("utf-8", errors="replace")
         except HTTPError as exc:
             http_status = exc.code
             raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
@@ -324,9 +353,12 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
             raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP {exc.code}）：{detail}", api_key)) from exc
         except OSError as exc:
             raise _provider_conn_error(action, exc, before_response=http_status is None) from exc
-        if "text/event-stream" in ctype or raw.lstrip().startswith("data:") or "\ndata:" in raw:
-            parsed = _response_from_stream(raw, action) if url.endswith("/responses") else _completion_from_stream(raw, action)
-        else:
+        if not streamed_response and ("text/event-stream" in ctype or raw.lstrip().startswith("data:") or "\ndata:" in raw):
+            parsed = (
+                _response_from_stream(raw.splitlines(), action, require_terminal=require_response_event)
+                if url.endswith("/responses") else _completion_from_stream(raw, action)
+            )
+        elif not streamed_response:
             try:
                 parsed = json.loads(raw)
                 if not isinstance(parsed, dict):
@@ -545,6 +577,7 @@ def responses_request_with_fallback(
     timeout: float = 120,
     on_protocol: Callable[[Protocol], None] | None = None,
     retry_disconnect: bool = False,
+    stream_responses: bool = False,
 ) -> dict[str, Any]:
     clean_base = base.rstrip("/")
     cache_key = (usage_provider(clean_base), str(body.get("model") or "").strip(), sha256(api_key.encode()).digest())
@@ -554,16 +587,17 @@ def responses_request_with_fallback(
     retries_left = _DISCONNECT_RETRIES if retry_disconnect else 0
     deadline = time.monotonic() + timeout if retry_disconnect else None
 
-    def send(url: str, request_body: dict[str, Any]) -> dict[str, Any]:
+    def send(url: str, request_body: dict[str, Any], *, require_event: bool = False) -> dict[str, Any]:
         nonlocal retries_left
+        options = {"require_response_event": True} if require_event else {}
         if deadline is None:
-            return provider_request(url, api_key, action, request_body, timeout=timeout)
+            return provider_request(url, api_key, action, request_body, timeout=timeout, **options)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ProviderTransportError(action, "连接模型服务超时")
             try:
-                return provider_request(url, api_key, action, request_body, timeout=remaining)
+                return provider_request(url, api_key, action, request_body, timeout=remaining, **options)
             except ProviderTransportError as exc:
                 if not (retries_left and exc.retryable and deadline - time.monotonic() >= 1 + _DISCONNECT_RETRY_DELAY):
                     raise
@@ -585,7 +619,17 @@ def responses_request_with_fallback(
     try:
         if on_protocol:
             on_protocol("responses")
-        res = send(clean_base + "/responses", body)
+        url = clean_base + "/responses"
+        if stream_responses:
+            try:
+                res = send(url, {**body, "stream": True}, require_event=True)
+            except BusinessError as exc:
+                code, detail = _extract_http_error_info(exc)
+                if code not in (400, 422) or not _UNSUPPORTED_STREAM_RE.search(detail):
+                    raise
+                res = send(url, body)
+        else:
+            res = send(url, body)
         with _ENDPOINT_PREFERENCE_LOCK:
             _ENDPOINT_PREFERENCE[cache_key] = "responses"
         return res

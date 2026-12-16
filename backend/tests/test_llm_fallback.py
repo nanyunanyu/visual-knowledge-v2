@@ -302,64 +302,27 @@ def test_non_unsupported_error_does_not_fall_back(
     assert len(rows) == 1 and rows[0].status == "failed"
 
 
-def test_agent_tool_loop_works_via_chat_completions_fallback(
+def test_agent_tool_loop_always_delegates_to_pi(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app import config
+    from app.collection import preparation
+    from app.llm import pi_runner
 
-    config.save_profile(
-        "agent",
-        config.AgentSettingsInput(
-            base_url="https://chat-only.example.com/v1",
-            api_key="sk-agent",
-            main_agent_model="claude-opus-4-5",
-            sub_agent_model="claude-sonnet-4-5",
-        ),
-    )
+    ctx = type("Context", (), {"id": "prep-1", "pi_clients": {}})()
+    monkeypatch.setattr(preparation, "current", lambda: ctx)
+    captured: dict = {}
 
-    seen_bodies: list[dict] = []
+    class FakePiClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
 
-    def fake_open_url(req, timeout: int):
-        body = json.loads(req.data.decode("utf-8"))
-        if req.full_url.endswith("/responses"):
-            raise _http_error(req.full_url, 501, "not implemented")
-        seen_bodies.append(body)
-        if len(seen_bodies) == 1:
-            return _FakeHTTPResponse(
-                json.dumps(
-                    {
-                        "choices": [
-                            {
-                                "message": {
-                                    "role": "assistant",
-                                    "content": None,
-                                    "tool_calls": [
-                                        {
-                                            "id": "call_1",
-                                            "type": "function",
-                                            "function": {"name": "probe_http", "arguments": '{"url":"https://example.org"}'},
-                                        }
-                                    ],
-                                }
-                            }
-                        ],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
-                    }
-                ).encode("utf-8")
-            )
-        return _FakeHTTPResponse(
-            json.dumps(
-                {
-                    "choices": [{"message": {"role": "assistant", "content": '```json\n{"summary": "ok", "source_order": ["a"]}\n```'}}],
-                    "usage": {"prompt_tokens": 140, "completion_tokens": 15},
-                }
-            ).encode("utf-8")
-        )
+        def run(self, prompt, *, progress_cb=None):
+            captured["prompt"] = prompt
+            return {"status": "ready"}
 
-    monkeypatch.setattr(llm_client, "_open_url", fake_open_url)
+    monkeypatch.setattr(pi_runner, "PiTaskClient", FakePiClient)
     toolbox = llm_agent.ProbeToolbox(entry_url="https://example.org")
-    monkeypatch.setattr(toolbox, "call", lambda name, args: {"status": 200, "url": args["url"]})
 
     out = llm_agent.run_agent_tool_loop(
         "Inspect site",
@@ -368,10 +331,7 @@ def test_agent_tool_loop_works_via_chat_completions_fallback(
         schema=llm_agent.DISPATCH_SCHEMA,
         include_test_script=False,
     )
-    assert out == {"summary": "ok", "source_order": ["a"]}
-    assert seen_bodies[0]["tools"][0]["function"]["name"] == "probe_http"
-    assert seen_bodies[0]["response_format"]["type"] == "json_schema"
-    # Second turn includes assistant tool_calls + tool output role message.
-    roles = [m["role"] for m in seen_bodies[1]["messages"]]
-    assert roles == ["user", "assistant", "tool"]
-    assert seen_bodies[1]["messages"][2]["tool_call_id"] == "call_1"
+    assert out == {"status": "ready"}
+    assert captured["toolbox"] is toolbox
+    assert captured["include_test_script"] is False
+    assert ctx.pi_clients["agent:dispatch_plan"]

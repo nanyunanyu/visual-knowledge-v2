@@ -22,6 +22,8 @@ export function createProvider(peer: Peer, sessionKey: string, schema: Record<st
         stream.push({ type: "start", partial: message });
         const input: any[] = [];
         const system = getCurrentSystemPrompt(context.messages);
+        const tools = getCurrentTools(context.messages);
+        const isCompaction = tools.length === 0 && system.toLowerCase().includes("summarization assistant");
         if (system) input.push({ role: "system", content: system });
         for (const m of context.messages) {
           if (m.role === "system") continue;
@@ -38,10 +40,10 @@ export function createProvider(peer: Peer, sessionKey: string, schema: Record<st
         }
         const body = {
           model: model.id, input,
-          tools: getCurrentTools(context.messages).map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters, strict: false })),
-          tool_choice: "auto", store: false, max_output_tokens: warm ? 1 : 16000,
+          tools: isCompaction ? [] : tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters, strict: false })),
+          tool_choice: isCompaction ? "none" : "auto", store: false, max_output_tokens: warm ? 1 : 16000,
           reasoning: { effort: thinkingLevel },
-          text: { format: { type: "json_schema", name: schemaName, strict: true, schema } },
+          ...(isCompaction ? {} : { text: { format: { type: "json_schema", name: schemaName, strict: true, schema } } }),
         };
         const result = await peer.request("model", { session_key: sessionKey, warm, body }, options?.signal);
         const output = result.output ?? [];

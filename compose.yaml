@@ -15,7 +15,7 @@ x-backend-env: &backend_env
   SANDBOX_AUTH_TOKEN: ${SANDBOX_AUTH_TOKEN:-workbench-sandbox-v2-local}
   PI_AGENT_URL: ws://pi-agent:8091
   PI_AGENT_TOKEN: ${PI_AGENT_TOKEN:-workbench-pi-v1-local}
-  AGENT_HARNESS: ${AGENT_HARNESS:-legacy}
+  AGENT_HARNESS: pi
   V1_IMAGES_DIR: /workbench/v1-images
 
 x-backend: &backend

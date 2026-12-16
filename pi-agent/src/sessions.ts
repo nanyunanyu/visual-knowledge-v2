@@ -53,7 +53,8 @@ export class SessionPool {
         noTools: "builtin", tools: customTools.map(t => t.name), customTools,
         resourceLoader: memoryResources(p.system_prompt), sessionManager: SessionManager.inMemory(),
         settingsManager: SettingsManager.inMemory({ cacheWarming: p.model.prompt_cache ? "idle" : "off",
-          compaction: { enabled: false }, retry: { enabled: false, provider: { maxRetries: 0 } } }),
+          compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+          retry: { enabled: false, provider: { maxRetries: 0 } } }),
       });
       entry = { session, owner: peer, born: this.now(), used: this.now(), busy: false, fingerprint: p.fingerprint };
       this.entries.set(p.session_key, entry);

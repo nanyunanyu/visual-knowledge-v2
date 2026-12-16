@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .. import config, jobs
+from .. import config
 from ..collection import sandbox_client, preparation
 from ..errors import BusinessError
 from ..usage import model_call_chain, usage_context
@@ -283,55 +283,6 @@ def _parse_json_answer(raw: str) -> dict[str, Any]:
     return parsed
 
 
-def _bind_current_stage_evidence(answer: dict[str, Any], toolbox: ProbeToolbox) -> dict[str, Any]:
-    """Replace model-echoed evidence IDs with receipts issued for this stage.
-
-    Models occasionally omit or mistype UUIDs they just received from tools.
-    The backend owns these receipts, so it can safely repair that reference
-    while still requiring a real successful probe before accepting a ready
-    result. Scope references are kept only when they match this stage and are
-    otherwise filled from an exact URL match.
-    """
-    ctx = toolbox.ctx
-    if not ctx:
-        return answer
-
-    receipts = [receipt for receipt in ctx.receipts if receipt.get("stage") == toolbox.stage]
-    by_id = {receipt["id"]: receipt for receipt in receipts}
-    status = answer.get("status")
-    claimed = answer.get("evidence_ids")
-    claimed = claimed if isinstance(claimed, list) else []
-    refs = list(dict.fromkeys(ref for ref in claimed if isinstance(ref, str) and ref in by_id))
-    if status == "ready":
-        refs = [ref for ref in refs if 200 <= int(by_id[ref].get("status") or 0) < 400]
-    if not refs:
-        refs = [
-            receipt["id"]
-            for receipt in receipts
-            if status != "ready" or 200 <= int(receipt.get("status") or 0) < 400
-        ]
-    answer["evidence_ids"] = refs
-
-    for scope in answer.get("scopes") or []:
-        if not isinstance(scope, dict):
-            continue
-        scope_claimed = scope.get("evidence_ids")
-        scope_refs = list(
-            dict.fromkeys(
-                ref for ref in scope_claimed or []
-                if isinstance(ref, str) and ref in by_id
-            )
-        )
-        if not scope_refs:
-            entry_url = scope.get("entry_url")
-            scope_refs = [
-                receipt["id"] for receipt in receipts
-                if entry_url and receipt.get("url") == entry_url
-            ]
-        scope["evidence_ids"] = scope_refs
-    return answer
-
-
 @model_call_chain()
 def run_agent_tool_loop(
     prompt: str,
@@ -346,139 +297,23 @@ def run_agent_tool_loop(
     stage: str = "",
 ) -> dict[str, Any]:
     from . import pi_runner
-    if pi_runner.enabled():
-        ctx = preparation.current()
-        if not ctx:
-            raise BusinessError(409, "Pi harness 需要受预算管理的准备任务")
-        effective_stage = stage or toolbox.stage
-        key = f"{effective_stage}:{schema_name}"
-        client = ctx.pi_clients.get(key)
-        if client is None:
-            client = pi_runner.PiTaskClient(
-                preparation_id=ctx.id, stage=effective_stage, toolbox=toolbox,
-                model_role=model_role, schema_name=schema_name, schema=schema,
-                max_turns=max_turns,
-            )
-            ctx.pi_clients[key] = client
-        else:
-            client.toolbox = toolbox
-        return client.run(prompt, progress_cb=progress_cb)
-
-    prof = config.profile("agent")
-    if not prof["api_key"]:
-        raise BusinessError(503, "请先在设置页配置 Agent API Key")
-    model = prof["sub_agent_model"] if model_role == "sub" else prof["main_agent_model"]
-    if not model:
-        model = prof["main_agent_model"] or prof["sub_agent_model"]
-    if not model:
-        raise BusinessError(503, "请先在设置页配置 Agent 模型 ID")
-
-    base = config.provider_base_url(prof["base_url"])
-    effort = config.agent_reasoning_effort()
-    tools = toolbox.definitions(include_test_script=include_test_script)
-    conversation: list[dict[str, Any]] = [{"role": "user", "content": prompt + "\n\n" + EVIDENCE_GUIDE}]
-    cb = progress_cb or toolbox.progress_cb
+    ctx = preparation.current()
+    if not ctx:
+        raise BusinessError(409, "Pi harness 需要受预算管理的准备任务")
     effective_stage = stage or toolbox.stage
-    action_label = "AI 脚本编写" if include_test_script else "AI 结构盘点"
-
-    for turn in range(1, max_turns + 1):
-        if toolbox.ctx:
-            toolbox.ctx.consume("turns")
-        toolbox.current_turn = turn
-        toolbox.max_turns = max_turns
-        if cb:
-            extra = f"，试跑 {toolbox.test_calls} 次" if include_test_script else ""
-            cb(
-                effective_stage,
-                f"{action_label}第 {turn}/{max_turns} 轮推理中（已探测 {toolbox.probe_calls} 次{extra}）...",
-                turn,
-                max_turns,
-                {
-                    "turn": turn,
-                    "max_turns": max_turns,
-                    "probe_calls": toolbox.probe_calls,
-                    "test_calls": toolbox.test_calls,
-                },
-            )
-        body = {
-            "model": model,
-            "input": conversation,
-            "tools": tools,
-            "tool_choice": "auto",
-            "store": False,
-            "max_output_tokens": 16000,
-            "reasoning": {"effort": effort},
-            "text": {
-                "format": {
-                    "type": "json_schema",
-                    "name": schema_name,
-                    "strict": True,
-                    "schema": schema,
-                }
-            },
-        }
-        with usage_context(stage=effective_stage):
-            result = llm_client.responses_request_with_fallback(base, prof["api_key"], f"Agent {schema_name}", body, timeout=preparation.bounded_timeout(180, preparing=bool(toolbox.ctx and toolbox.ctx.phase != "repair")))
-        output = result.get("output") or []
-        calls = [item for item in output if isinstance(item, dict) and item.get("type") == "function_call"]
-        if calls:
-            conversation.extend(output)
-            for call in calls:
-                name = str(call.get("name") or "")
-                try:
-                    args = json.loads(call.get("arguments") or "{}")
-                except ValueError:
-                    args = {}
-                try:
-                    tool_out = toolbox.call(name, args if isinstance(args, dict) else {})
-                    text = json.dumps(tool_out, ensure_ascii=False)
-                except jobs.LeaseLost:
-                    raise
-                except Exception as exc:
-                    if isinstance(exc, BusinessError) and exc.status_code == 408:
-                        raise
-                    text = json.dumps({"error": str(exc)}, ensure_ascii=False)
-                conversation.append(
-                    {
-                        "type": "function_call_output",
-                        "call_id": call.get("call_id"),
-                        "output": text,
-                    }
-                )
-            continue
-
-        answer = llm_client.response_answer(result)
-        if not answer:
-            raise BusinessError(502, "Agent 未返回有效结构化输出")
-        try:
-            parsed = _parse_json_answer(answer)
-            if toolbox.ctx:
-                try:
-                    parsed = _bind_current_stage_evidence(parsed, toolbox)
-                    refs = parsed.get("evidence_ids") or []
-                    records = toolbox.ctx.validate_refs(refs, successful=parsed.get("status") == "ready")
-                    if parsed.get("status") == "manual" and any(int(r.get("status") or 0) in {401, 403} for r in records):
-                        toolbox.ctx.status = "blocked"
-                        return parsed
-                    if parsed.get("status") == "ready":
-                        if not include_test_script and not parsed.get("scopes"):
-                            raise BusinessError(422, "盘点缺少有效栏目清单")
-                        if not toolbox.probe_calls:
-                            raise BusinessError(422, "本阶段尚未实际探测网页")
-                        if include_test_script and hashlib.sha256(str(parsed.get("script_code") or "").encode()).hexdigest() not in toolbox.tested_hashes:
-                            raise BusinessError(422, "最终代码尚未完成有效样图试跑，请试跑最终代码")
-                    else:
-                        # Do not accept an AI label alone as proof of a gate or no-image site.
-                        raise BusinessError(422, "受阻或无图片结论需人工核对，已保存探测报告")
-                except BusinessError as exc:
-                    conversation.extend(output)
-                    conversation.append({"role": "user", "content": f"后端检查未通过：{exc.detail}。请使用工具补齐证据。"})
-                    continue
-            return parsed
-        except ValueError as exc:
-            raise BusinessError(502, f"Agent 返回的 JSON 无法解析：{exc}") from exc
-
-    raise BusinessError(502, "Agent 工具调用轮次超过上限")
+    key = f"{effective_stage}:{schema_name}"
+    client = ctx.pi_clients.get(key)
+    if client is None:
+        client = pi_runner.PiTaskClient(
+            preparation_id=ctx.id, stage=effective_stage, toolbox=toolbox,
+            model_role=model_role, schema_name=schema_name, schema=schema,
+            include_test_script=include_test_script,
+            max_turns=max_turns,
+        )
+        ctx.pi_clients[key] = client
+    else:
+        client.toolbox = toolbox
+    return client.run(prompt, progress_cb=progress_cb)
 
 
 def run_structured_prompt(

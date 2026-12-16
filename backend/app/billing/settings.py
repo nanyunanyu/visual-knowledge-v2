@@ -1,7 +1,6 @@
 """Validated billing configuration; independent of model requests and delivery."""
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -9,13 +8,13 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .. import config
+from ..db import advisory_lock, db_session
+from ..db.models import AppSetting
 
 BILLING_KEY = "billing.settings"
 
 
-class ModelRate(BaseModel):
-    provider: str = Field(min_length=1, max_length=500)
-    model: str = Field(min_length=1, max_length=200)
+class TokenRate(BaseModel):
     input_price_per_million: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
     output_price_per_million: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
     cache_read_price_per_million: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
@@ -24,6 +23,16 @@ class ModelRate(BaseModel):
     price_source: str = Field(default="manual", max_length=100)
     price_fetched_at: datetime | None = None
     reference_price: bool = False
+
+    @field_validator("currency")
+    @classmethod
+    def normalize_currency(cls, value: str) -> str:
+        return value.upper()
+
+
+class ModelRate(TokenRate):
+    provider: str = Field(min_length=1, max_length=500)
+    model: str = Field(min_length=1, max_length=200)
 
     @field_validator("model", mode="before")
     @classmethod
@@ -35,16 +44,13 @@ class ModelRate(BaseModel):
     def normalize_provider(cls, value: str) -> str:
         return _normalize_provider(value)
 
-    @field_validator("currency")
-    @classmethod
-    def normalize_currency(cls, value: str) -> str:
-        return value.upper()
-
-
-class BillingSettingsInput(BaseModel):
-    currency: str = Field(default="USD", min_length=3, max_length=3)
+class BudgetInput(BaseModel):
     daily_budget: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     monthly_budget: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class SharedRatesInput(BaseModel):
+    currency: str = Field(default="USD", min_length=3, max_length=3)
     rates: list[ModelRate] = Field(default_factory=list, max_length=100)
 
     @field_validator("currency")
@@ -62,6 +68,10 @@ class BillingSettingsInput(BaseModel):
         return self
 
 
+class BillingSettingsInput(SharedRatesInput, BudgetInput):
+    pass
+
+
 def _normalize_provider(value: str) -> str:
     parsed = urlsplit(value.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -74,13 +84,28 @@ def _normalize_provider(value: str) -> str:
 
 
 def billing_settings() -> dict[str, Any]:
+    return parse_billing_settings(config.get_setting(BILLING_KEY, "{}")).model_dump(mode="json")
+
+
+def parse_billing_settings(raw: str) -> BillingSettingsInput:
     try:
-        data = json.loads(config.get_setting(BILLING_KEY, "{}"))
-        return BillingSettingsInput.model_validate(data).model_dump(mode="json")
-    except Exception:
-        return BillingSettingsInput().model_dump()
+        return BillingSettingsInput.model_validate_json(raw)
+    except ValueError:
+        return BillingSettingsInput()
 
 
 def save_billing_settings(payload: BillingSettingsInput) -> dict[str, Any]:
-    config.set_setting(BILLING_KEY, json.dumps(payload.model_dump(mode="json"), ensure_ascii=False))
+    with db_session() as db:
+        advisory_lock(db, BILLING_KEY)
+        db.merge(AppSetting(key=BILLING_KEY, value=payload.model_dump_json()))
     return payload.model_dump(mode="json")
+
+
+def update_billing_settings(payload: BudgetInput | SharedRatesInput) -> dict[str, Any]:
+    with db_session() as db:
+        advisory_lock(db, BILLING_KEY)
+        row = db.get(AppSetting, BILLING_KEY)
+        current = parse_billing_settings(row.value if row else "{}")
+        updated = BillingSettingsInput.model_validate({**current.model_dump(), **payload.model_dump()})
+        db.merge(AppSetting(key=BILLING_KEY, value=updated.model_dump_json()))
+        return updated.model_dump(mode="json")

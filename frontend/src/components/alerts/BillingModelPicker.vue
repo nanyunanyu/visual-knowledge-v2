@@ -1,26 +1,46 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { toast } from "../../api";
-import { fetchBillingModels, type BillingCatalog, type ProfileKind } from "../../api/alerts";
+import { fetchBillingModels, type BillingCatalog } from "../../api/alerts";
+import { loadModelSettings, type ProviderConnection } from "../../api/modelSettings";
 import AppDialog from "../ui/AppDialog.vue";
 import HelpTooltip from "../ui/HelpTooltip.vue";
 
 const props = defineProps<{ currency: string }>();
 const emit = defineEmits<{ apply: [catalog: BillingCatalog] }>();
 const open = ref(false);
-const kind = ref<ProfileKind>("agent");
+const providerId = ref("");
+const providers = ref<ProviderConnection[]>([]);
 const loading = ref(false);
 const catalog = ref<BillingCatalog | null>(null);
 const selected = ref<string[]>([]);
 const search = ref("");
 const visibleModels = computed(() => catalog.value?.models.filter((item) => item.model.toLowerCase().includes(search.value.toLowerCase())) || []);
 
-async function fetchModels() {
+async function openPicker() {
+  open.value = true;
   loading.value = true;
   catalog.value = null;
   selected.value = [];
   try {
-    catalog.value = await fetchBillingModels(kind.value);
+    providers.value = (await loadModelSettings()).providers.filter((provider) => provider.enabled && provider.api_key_configured);
+    if (!providers.value.some((provider) => provider.id === providerId.value)) {
+      providerId.value = providers.value[0]?.id ?? "";
+    }
+  } catch (error) {
+    toast.error((error as Error).message);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function fetchModels() {
+  if (!providerId.value) return;
+  loading.value = true;
+  catalog.value = null;
+  selected.value = [];
+  try {
+    catalog.value = await fetchBillingModels({ provider_id: providerId.value });
     toast.success('获取到 ' + catalog.value.models.length + ' 个模型');
   } catch (error) {
     toast.error((error as Error).message);
@@ -36,20 +56,22 @@ function apply() {
 </script>
 
 <template>
-  <button type="button" class="rounded-lg border border-slate-200 px-3 py-1.5 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" @click="open = true">获取模型</button>
+  <button type="button" class="rounded-lg border border-slate-200 px-3 py-1.5 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800" @click="openPicker">获取模型</button>
   <AppDialog v-model:open="open" title="获取模型与单价" description="选择模型连接，获取模型价格并添加到费率配置。" max-width="max-w-3xl">
     <div class="space-y-4 text-sm">
       <div class="flex flex-wrap gap-2">
         <label class="flex items-center gap-2">模型连接
-          <select v-model="kind" :disabled="loading" class="rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950" @change="catalog = null; selected = []">
-            <option value="agent">Agent</option><option value="vision">视觉</option><option value="audit">审核（沿用现有回退规则）</option>
+          <select v-model="providerId" :disabled="loading" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950" @change="catalog = null; selected = []">
+            <option v-if="!providers.length" value="">暂无已配置的连接</option>
+            <option v-for="provider in providers" :key="provider.id" :value="provider.id">{{ provider.name }}</option>
           </select>
         </label>
         <HelpTooltip label="模型价格来源说明" text="使用已保存的模型连接，优先读取服务商价格，缺失时补充公开参考价。实际收费以服务商为准，添加后需保存费率配置。" />
-        <button type="button" :disabled="loading" class="rounded-lg bg-slate-900 px-3 py-2 text-white disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950" @click="fetchModels">{{ loading ? '获取中…' : '获取模型及单价' }}</button>
+        <button type="button" :disabled="loading || !providerId" class="rounded-lg bg-slate-900 px-3 py-2 text-white disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950" @click="fetchModels">{{ loading ? '获取中…' : '获取模型及单价' }}</button>
       </div>
       <template v-if="catalog">
         <p class="break-all text-xs text-slate-500">服务商：{{ catalog.provider }}</p>
+        <p v-if="catalog.catalog_warning" class="text-amber-700 dark:text-amber-400">{{ catalog.catalog_warning }}</p>
         <input v-model="search" aria-label="搜索模型" placeholder="搜索模型 ID" class="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950" />
         <div class="flex items-center justify-between text-xs">
           <button type="button" class="text-sky-600" @click="selected = visibleModels.map((item) => item.model)">选择当前结果</button>

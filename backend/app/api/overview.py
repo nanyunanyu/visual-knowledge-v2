@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Header
 from sqlalchemy import func, select, text
 
-from .. import config, constants, prompts
+from .. import config, constants, model_settings, prompts
 from ..collection import sandbox_client
 from ..db import db_session
 from ..db.models import Asset, AssetAnnotation, CollectionRun, ModelUsage, Site
@@ -180,9 +180,7 @@ def meta():
         "priority_subjects": list(constants.PRIORITY_SUBJECTS),
         "site_statuses": list(constants.SITE_COLLECTION_STATUSES),
         "ai_states": list(constants.AI_STAGE_STATES),
-        "agent": config.public_profile("agent"),
-        "vision": config.public_profile("vision"),
-        "audit": config.public_profile("audit"),
+        **model_settings.legacy_status(),
         "collector": config.collector_options(),
         "discovery": discovery_svc.discovery_config(),
         "sandbox": sandbox_client.check_health(),

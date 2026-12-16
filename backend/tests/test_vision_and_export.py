@@ -13,6 +13,7 @@ from fastapi import UploadFile
 from fastapi.testclient import TestClient
 
 from app import config, prompts
+from app.model_settings import Connection, ResolvedModel
 from app.main import app
 from app.assets.export import export_delivery_zip_stream
 from app.assets.quality import inspect_image
@@ -112,8 +113,8 @@ def test_pipeline_audit_connection_failure_clears_running_state(isolated_env: Pa
         seen_keys={"url:https://audit.example.org/image.png"},
     )
     assert outcome == "collected" and asset_id
-    monkeypatch.setattr(vision_svc, "_vision_model_settings", lambda: ("https://example.org/v1", "key", "vision"))
-    monkeypatch.setattr(vision_svc, "_audit_model_settings", lambda: ("https://example.org/v1", "key", "audit", "low"))
+    monkeypatch.setattr(vision_svc, "_vision_model_settings", lambda: ResolvedModel(Connection("test-vision", "Test vision", "https://example.org/v1", "key"), "vision", "high"))
+    monkeypatch.setattr(vision_svc, "_audit_model_settings", lambda: ResolvedModel(Connection("test-audit", "Test audit", "https://example.org/v1", "key"), "audit", "low"))
     monkeypatch.setattr(
         vision_svc,
         "_run_screening",

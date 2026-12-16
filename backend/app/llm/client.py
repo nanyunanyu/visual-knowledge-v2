@@ -1,8 +1,6 @@
 """Unified OpenAI-compatible Responses / Chat Completions HTTP client with SSE assembly."""
 from __future__ import annotations
 
-import base64
-import io
 import json
 import os
 import re
@@ -10,21 +8,22 @@ import socket
 import ssl
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from hashlib import sha256
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import certifi
-from PIL import Image
-from pydantic import BaseModel, Field
 
 from .. import config, constants
 from ..errors import BusinessError
 from ..jobs import repository as job_repo
-from ..usage import begin_model_call, finish_model_call, model_call_chain, usage_context
+from ..usage import begin_model_call, finish_model_call, model_call_chain
 
 
-_ENDPOINT_PREFERENCE: dict[tuple[str, str], str] = {}
+Protocol = Literal["responses", "chat_completions"]
+_ENDPOINT_PREFERENCE: dict[tuple[str, str, bytes], Protocol] = {}
 _ENDPOINT_PREFERENCE_LOCK = threading.Lock()
 
 _UNSUPPORTED_RESPONSES_RE = re.compile(
@@ -313,7 +312,7 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
             except Exception:
                 parsed = {"error_response": raw[:3000]}
                 detail = raw[:300] or str(exc)
-            raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP {exc.code}）：{detail}")) from exc
+            raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP {exc.code}）：{detail}", api_key)) from exc
         except OSError as exc:
             raise _provider_conn_error(action, exc) from exc
         if "text/event-stream" in ctype or raw.lstrip().startswith("data:") or "\ndata:" in raw:
@@ -328,7 +327,7 @@ def provider_request(url: str, api_key: str, action: str, body: dict[str, Any] |
             if isinstance(parsed.get("error"), dict):
                 err = parsed["error"]
                 detail = str(err.get("message") or err.get("code") or "模型返回错误")
-                raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP 500）：{detail}"))
+                raise BusinessError(502, config.redact_secrets(f"{action}失败（HTTP 500）：{detail}", api_key))
     except BaseException as exc:
         if call_id is not None:
             status = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit, job_repo.LeaseLost)) else "failed"
@@ -536,14 +535,17 @@ def responses_request_with_fallback(
     body: dict[str, Any],
     *,
     timeout: int = 120,
+    on_protocol: Callable[[Protocol], None] | None = None,
 ) -> dict[str, Any]:
     clean_base = base.rstrip("/")
-    cache_key = (usage_provider(clean_base), str(body.get("model") or "").strip())
+    cache_key = (usage_provider(clean_base), str(body.get("model") or "").strip(), sha256(api_key.encode()).digest())
     with _ENDPOINT_PREFERENCE_LOCK:
         preferred = _ENDPOINT_PREFERENCE.get(cache_key)
 
     if preferred == "chat_completions":
         try:
+            if on_protocol:
+                on_protocol("chat_completions")
             return _call_chat_completions_with_fallback(clean_base, api_key, action, body, timeout=timeout)
         except BusinessError as exc:
             code, detail = _extract_http_error_info(exc)
@@ -553,6 +555,8 @@ def responses_request_with_fallback(
                 _ENDPOINT_PREFERENCE.pop(cache_key, None)
 
     try:
+        if on_protocol:
+            on_protocol("responses")
         res = provider_request(clean_base + "/responses", api_key, action, body, timeout=timeout)
         with _ENDPOINT_PREFERENCE_LOCK:
             _ENDPOINT_PREFERENCE[cache_key] = "responses"
@@ -562,6 +566,8 @@ def responses_request_with_fallback(
         if not _is_responses_unsupported_error(code, detail):
             raise
 
+    if on_protocol:
+        on_protocol("chat_completions")
     res = _call_chat_completions_with_fallback(clean_base, api_key, action, body, timeout=timeout)
     with _ENDPOINT_PREFERENCE_LOCK:
         _ENDPOINT_PREFERENCE[cache_key] = "chat_completions"
@@ -583,39 +589,7 @@ def usage_provider(url: str) -> str:
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
 
 
-class ModelLookupInput(BaseModel):
-    base_url: str = Field(default="", max_length=2000)
-    api_key: str = Field(default="", max_length=8192)
-    clear_api_key: bool = False
-
-
-class ModelTestInput(ModelLookupInput):
-    model: str = Field(default="", max_length=200)
-    sub_agent_model: str = Field(default="", max_length=200)
-    reasoning_effort: config.ReasoningEffort | str = ""
-
-
-def _resolve_connection(kind: str, payload: ModelLookupInput) -> tuple[str, str]:
-    if payload.clear_api_key:
-        raise BusinessError(422, "请填写 API Key 后再执行操作")
-    saved = config.profile(kind)
-    raw_base = payload.base_url.strip() or (config.profile("vision")["base_url"] if kind == "audit" else "")
-    base = config.provider_base_url(raw_base)
-    key = payload.api_key.strip()
-    if not key:
-        if kind == "audit" and not payload.api_key.strip():
-            key = config.effective_audit_profile()["_api_key"]
-        elif saved["api_key"] and config._same_provider(base, saved["base_url"]):
-            key = saved["api_key"]
-    if not key:
-        raise BusinessError(422, "请填写 API Key")
-    return base, key
-
-
-def model_catalog(kind: str, payload: ModelLookupInput) -> tuple[str, list[dict[str, Any]]]:
-    if kind not in {"agent", "vision", "audit"}:
-        raise BusinessError(404, "未知模型类型")
-    base, key = _resolve_connection(kind, payload)
+def provider_catalog(base: str, key: str) -> tuple[str, list[dict[str, Any]]]:
     result = provider_request(base + "/models", key, "获取模型列表", None, timeout=30)
     raw = result.get("data")
     if not isinstance(raw, list):
@@ -627,63 +601,3 @@ def model_catalog(kind: str, payload: ModelLookupInput) -> tuple[str, list[dict[
             if model_id:
                 models.setdefault(model_id, {**item, "id": model_id})
     return usage_provider(base), [models[key] for key in sorted(models)]
-
-
-def list_models(kind: str, payload: ModelLookupInput) -> dict[str, Any]:
-    _, models = model_catalog(kind, payload)
-    return {"models": [{"id": item["id"]} for item in models]}
-
-
-def test_model_config(kind: str, payload: ModelTestInput) -> dict[str, Any]:
-    if kind not in {"agent", "vision", "audit"}:
-        raise BusinessError(404, "未知模型类型")
-    base, key = _resolve_connection(kind, payload)
-    model = payload.model.strip() or (config.effective_audit_profile()["effective_model"] if kind == "audit" else "")
-    if not model:
-        raise BusinessError(422, "请先填写模型 ID")
-    effort = (
-        payload.reasoning_effort.strip()
-        if payload.reasoning_effort
-        else (config.agent_reasoning_effort() if kind == "agent" else config.vision_reasoning_effort())
-    )
-    if kind == "agent":
-        body = {
-            "model": model,
-            "input": "Reply strictly with JSON: {\"ok\": true}",
-            "store": False,
-            "max_output_tokens": 500,
-            "reasoning": {"effort": effort or "high"},
-        }
-        with usage_context(stage="connection_test_agent"):
-            res = responses_request_with_fallback(base, key, "测试 Agent 模型", body, timeout=45)
-        if not response_answer(res):
-            raise BusinessError(502, "Agent 模型测试未返回文本内容")
-        suffix = "（Chat Completions 兼容）" if res.get("choices") else ""
-        return {"ok": True, "message": f"Agent 模型 {model} 连接正常{suffix}"}
-
-    img = Image.new("RGB", (64, 64), (240, 244, 248))
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    body = {
-        "model": model,
-        "stream": True,
-        "store": False,
-        "max_output_tokens": 500,
-        "reasoning": {"effort": effort or "high"},
-        "input": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "Reply strictly with JSON: {\"ok\": true}"},
-                    {"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"},
-                ],
-            }
-        ],
-    }
-    with usage_context(stage=f"connection_test_{kind}"):
-        res = responses_request_with_fallback(base, key, f"测试 {kind} 模型", body, timeout=60)
-    if not response_answer(res):
-        raise BusinessError(502, f"{kind} 模型测试未返回文本内容")
-    suffix = "（Chat Completions 兼容）" if res.get("choices") else ""
-    return {"ok": True, "message": f"模型 {model} 图像理解连接正常{suffix}"}

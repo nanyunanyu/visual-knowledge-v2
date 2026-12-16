@@ -41,7 +41,7 @@ export function createProvider(peer: Peer, sessionKey: string, schema: Record<st
         const body = {
           model: model.id, input,
           tools: isCompaction ? [] : tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters, strict: false })),
-          tool_choice: isCompaction ? "none" : "auto", store: false, max_output_tokens: warm ? 1 : 16000,
+          tool_choice: isCompaction ? "none" : "auto", store: false, max_output_tokens: warm ? 1 : model.maxTokens,
           reasoning: { effort: thinkingLevel },
           ...(isCompaction ? {} : { text: { format: { type: "json_schema", name: schemaName, strict: true, schema } } }),
         };

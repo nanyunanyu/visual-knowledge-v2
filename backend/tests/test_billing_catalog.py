@@ -4,18 +4,22 @@ import pytest
 from decimal import Decimal
 from pydantic import ValidationError
 
-from app import config
+from app import model_settings
 from app.billing import pricing
 from app.billing.catalog import BillingModelsInput, billing_models
 from app.billing.settings import BillingSettingsInput, ModelRate
 from app.billing.usage import calculate_cost, normalize_usage
+from app.errors import BusinessError
 from app.llm import client
 
 
 @pytest.mark.parametrize("kind", ["agent", "vision", "audit"])
-def test_saved_connection_catalog_deduplicates_and_uses_exact_reference_prices(monkeypatch, kind):
-    monkeypatch.setattr(config, "profile", lambda _: {"base_url": "https://relay.example/v1", "api_key": "saved-secret"})
-    monkeypatch.setattr(config, "effective_audit_profile", lambda: {"effective_base_url": "https://relay.example/v1", "_api_key": "saved-secret"})
+def test_saved_connection_catalog_deduplicates_and_uses_exact_reference_prices(isolated_env, monkeypatch, kind):
+    for prefix in ("AGENT", "VISION"):
+        monkeypatch.setenv(f"{prefix}_API_BASE_URL", "https://relay.example/v1")
+        monkeypatch.setenv(f"{prefix}_API_KEY", "saved-secret")
+    for field in ("API_BASE_URL", "API_KEY", "MODEL"):
+        monkeypatch.delenv(f"AUDIT_{field}", raising=False)
     calls = []
     def request(url, key, action, body, **kwargs):
         calls.append((url, key, body))
@@ -32,23 +36,25 @@ def test_saved_connection_catalog_deduplicates_and_uses_exact_reference_prices(m
     assert result["models"][1]["input_price_per_million"] is None
     assert result["models"][1]["price_error"]
     assert "saved-secret" not in str(result)
-    assert client.list_models(kind, client.ModelLookupInput(base_url="https://relay.example/v1")) == {"models": [{"id": "known"}, {"id": "other/known"}, {"id": "unknown"}]}
 
 
-def test_openrouter_prices_take_priority_and_zero_prices_are_valid(monkeypatch):
-    monkeypatch.setattr(client, "model_catalog", lambda *_: ("https://openrouter.ai/api/v1", [{"id": "free-model", "pricing": {"prompt": "0", "completion": "0"}}]))
-    monkeypatch.setattr(config, "profile", lambda _: {"base_url": "https://openrouter.ai/api/v1"})
+def test_openrouter_prices_take_priority_and_zero_prices_are_valid(isolated_env, monkeypatch):
+    monkeypatch.setattr(client, "provider_catalog", lambda *_: ("https://openrouter.ai/api/v1", [{"id": "free-model", "pricing": {"prompt": "0", "completion": "0"}}]))
+    selected = model_settings.save_provider(None, model_settings.ProviderInput(
+        revision=0, name="OpenRouter", base_url="https://openrouter.ai/api/v1", api_key="saved-secret",
+    ))
     monkeypatch.setattr(pricing, "public_catalog", lambda: pytest.fail("Provider price should avoid public lookup"))
-    result = billing_models(BillingModelsInput(kind="agent"))["models"][0]
+    result = billing_models(BillingModelsInput(provider_id=selected["saved_provider_id"]))["models"][0]
     assert result["input_price_per_million"] == 0
     assert result["output_price_per_million"] == 0
     assert result["price_source"] == "openrouter"
     assert result["reference_price"] is False
 
 
-def test_catalog_failure_keeps_models_and_marks_missing_prices(monkeypatch):
-    monkeypatch.setattr(client, "model_catalog", lambda *_: ("https://relay.example/v1", [{"id": "model"}]))
-    monkeypatch.setattr(config, "profile", lambda _: {"base_url": "https://relay.example/v1"})
+def test_catalog_failure_keeps_models_and_marks_missing_prices(isolated_env, monkeypatch):
+    monkeypatch.setattr(client, "provider_catalog", lambda *_: ("https://relay.example/v1", [{"id": "model"}]))
+    monkeypatch.setenv("VISION_API_BASE_URL", "https://relay.example/v1")
+    monkeypatch.setenv("VISION_API_KEY", "saved-secret")
     def unavailable():
         raise OSError("offline")
     monkeypatch.setattr(pricing, "public_catalog", unavailable)
@@ -56,6 +62,26 @@ def test_catalog_failure_keeps_models_and_marks_missing_prices(monkeypatch):
     assert item["model"] == "model"
     assert item["input_price_per_million"] is None
     assert "不可用" in item["price_error"]
+
+
+def test_manual_model_used_for_prices_when_provider_has_no_catalog(isolated_env, monkeypatch):
+    state = model_settings.save_provider(None, model_settings.ProviderInput(
+        revision=0, name="Relay", base_url="https://relay.example/v1", api_key="saved-secret",
+    ))
+    provider_id = state["saved_provider_id"]
+    model_settings.save_models(provider_id, model_settings.ModelsInput(
+        revision=state["revision"], add=[model_settings.ModelDetails(upstream_id="manual")],
+    ))
+
+    def no_catalog(*args):
+        raise BusinessError(502, "模型列表不可用")
+
+    monkeypatch.setattr(client, "provider_catalog", no_catalog)
+    monkeypatch.setattr(pricing, "public_catalog", lambda: ({}, "2026-12-10T00:00:00+00:00"))
+    result = billing_models(BillingModelsInput(provider_id=provider_id))
+    assert result["provider"] == "https://relay.example/v1"
+    assert result["models"][0]["model"] == "manual"
+    assert "本地保存的模型" in result["catalog_warning"]
 
 
 @pytest.mark.parametrize("amount", [None, True, "NaN", "Infinity", "-0.1", "not-a-price"])

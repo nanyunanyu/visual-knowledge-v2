@@ -6,7 +6,10 @@ from ..alerts import service as alert_svc
 from ..alerts.contracts import ProductionAlertSettings
 from ..alerts.rules_settings import rules_settings, save_rules_settings
 from ..billing.catalog import BillingModelsInput, billing_models
-from ..billing.settings import BillingSettingsInput, billing_settings, save_billing_settings
+from ..billing.settings import (
+    BillingSettingsInput, BudgetInput, SharedRatesInput, billing_settings, save_billing_settings,
+    update_billing_settings,
+)
 from ..errors import BusinessError
 from ..usage_reports.service import enqueue_manual_report
 from ..usage_reports.settings import UsageReportSettingsInput, report_settings, save_report_settings
@@ -60,6 +63,16 @@ def get_billing_settings():
 @router.put("/alerts/billing-settings")
 def put_billing_settings(payload: BillingSettingsInput):
     return save_billing_settings(payload)
+
+
+@router.patch("/alerts/billing-settings")
+def save_budgets(payload: BudgetInput):
+    return update_billing_settings(payload)
+
+
+@router.put("/alerts/billing-rates")
+def save_shared_rates(payload: SharedRatesInput):
+    return update_billing_settings(payload)
 
 
 @router.post("/alerts/billing-models")

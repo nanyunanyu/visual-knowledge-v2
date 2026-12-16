@@ -9,14 +9,18 @@ import base64
 import hashlib
 import json
 import re
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 from uuid import uuid4
 
+from .billing.connection_rates import effective_rate
 from .billing.settings import BILLING_KEY, BillingSettingsInput, ModelRate, billing_settings, save_billing_settings
 from .billing.statistics import budget_periods
 from .billing.usage import calculate_cost, normalize_usage
 from .db import db_session, utcnow
 from .db.models import Asset, ModelCallLog, ModelUsage
+
+if TYPE_CHECKING:
+    from .model_settings import Connection
 
 _context: ContextVar[dict[str, str]] = ContextVar("usage_context", default={})
 _call_chain: ContextVar[dict[str, Any] | None] = ContextVar("model_call_chain", default=None)
@@ -90,12 +94,11 @@ def begin_model_call(*, provider: str, model: str, endpoint: str, action: str, r
     images: list[dict[str, Any]] = []
     # Retain small image descriptors, but never persist new request bodies.
     _safe_payload(request_payload, images, secrets)
-    profile = billing_settings()
-    rate = next((r for r in profile["rates"] if r["provider"] == provider and r["model"] == model), None)
-    input_price = Decimal(str(rate["input_price_per_million"])) if rate else None
-    output_price = Decimal(str(rate["output_price_per_million"])) if rate else None
-    cache_price = Decimal(str(rate["cache_read_price_per_million"])) if rate and rate["cache_read_price_per_million"] is not None else None
-    currency = rate["currency"] if rate else profile["currency"]
+    connection_id = context.get("provider_connection_id")
+    rate, currency = effective_rate(provider, model, connection_id)
+    input_price = Decimal(str(rate.input_price_per_million)) if rate else None
+    output_price = Decimal(str(rate.output_price_per_million)) if rate else None
+    cache_price = Decimal(str(rate.cache_read_price_per_million)) if rate and rate.cache_read_price_per_million is not None else None
     from urllib.parse import urlsplit, urlunsplit
     parts = urlsplit(endpoint)
     endpoint_netloc = parts.netloc.rsplit("@", 1)[-1]
@@ -103,8 +106,11 @@ def begin_model_call(*, provider: str, model: str, endpoint: str, action: str, r
     provider_parts = urlsplit(provider)
     provider_netloc = provider_parts.netloc.rsplit("@", 1)[-1]
     safe_provider = urlunsplit((provider_parts.scheme, provider_netloc, provider_parts.path, "", ""))
+    connection_name = context.get("provider_connection_name")
+    if connection_name:
+        connection_name = str(_safe_payload(connection_name, [], secrets))
     search_text = str(_safe_payload(" ".join([
-        safe_provider, model, action, context.get("stage", "unattributed"),
+        safe_provider, connection_name or "", model, action, context.get("stage", "unattributed"),
         context.get("site_id", ""), context.get("asset_id", ""), context.get("job_id", ""), chain["id"],
     ]), [], secrets))
     with db_session() as db:
@@ -115,6 +121,7 @@ def begin_model_call(*, provider: str, model: str, endpoint: str, action: str, r
         row = ModelCallLog(
             logical_call_id=chain["id"], attempt_no=chain["attempt"], parent_call_id=chain.get("parent_id"),
             provider=str(_safe_payload(safe_provider, [], secrets)), model=model, endpoint=str(_safe_payload(safe_endpoint, [], secrets)), action=action,
+            provider_connection_id=connection_id, provider_connection_name=connection_name,
             stage=context.get("stage", "unattributed"), site_id=context.get("site_id", ""),
             asset_id=context.get("asset_id", ""), job_id=context.get("job_id", ""),
             image_metadata=images, search_text=search_text,
@@ -126,6 +133,7 @@ def begin_model_call(*, provider: str, model: str, endpoint: str, action: str, r
         db.add(ModelUsage(
             model_call_id=row.id, site_id=context.get("site_id", ""), asset_id=context.get("asset_id", ""),
             stage=context.get("stage", "unattributed"), provider=str(_safe_payload(safe_provider, [], secrets)), model=model,
+            provider_connection_id=connection_id,
             input_tokens=0, cache_read_tokens=0, output_tokens=0, usage_known=False,
             input_price_per_million=input_price, cache_read_price_per_million=cache_price,
             output_price_per_million=output_price, cost=None, currency=currency, status="started",
@@ -171,13 +179,14 @@ def finish_model_call(call_id: int, *, status: str, raw_response: str = "", resp
                 bill.usage_known = True
                 bill.cost = row.cost
         row.search_text = str(_safe_payload(" ".join([
-            row.provider, row.model, row.action, row.stage, row.site_id, row.asset_id,
+            row.provider, row.provider_connection_name or "", row.model, row.action, row.stage, row.site_id, row.asset_id,
             row.job_id, row.logical_call_id, status, error_type, row.error_detail,
         ]), [], secrets))
 
 
 @contextmanager
-def usage_context(*, site_id: str = "", asset_id: str = "", stage: str = "", job_id: str = "") -> Iterator[None]:
+def usage_context(*, site_id: str = "", asset_id: str = "", stage: str = "", job_id: str = "",
+                  connection: Connection | None = None) -> Iterator[None]:
     current = _context.get()
     merged = {**current}
     if site_id:
@@ -188,6 +197,8 @@ def usage_context(*, site_id: str = "", asset_id: str = "", stage: str = "", job
         merged["job_id"] = job_id
     if stage:
         merged["stage"] = stage
+    if connection is not None:
+        merged.update(provider_connection_id=connection.id, provider_connection_name=connection.name)
     token = _context.set(merged)
     try:
         yield
@@ -199,18 +210,17 @@ def record_model_request(*, provider: str, model: str, usage: Any, status: str) 
     if not model:
         return
     context = _context.get()
-    profile = billing_settings()
+    connection_id = context.get("provider_connection_id")
     normalized = normalize_usage(usage)
-    rate = next((r for r in profile["rates"] if r["provider"] == provider and r["model"] == model), None)
+    rate, currency = effective_rate(provider, model, connection_id)
     usage_known = normalized is not None
     input_tokens = normalized.input_tokens if normalized else 0
     output_tokens = normalized.output_tokens if normalized else 0
     cache_read_tokens = normalized.cache_read_tokens if normalized else 0
-    input_price = Decimal(str(rate["input_price_per_million"])) if rate else None
-    output_price = Decimal(str(rate["output_price_per_million"])) if rate else None
-    cache_read_price = Decimal(str(rate["cache_read_price_per_million"])) if rate and rate["cache_read_price_per_million"] is not None else None
+    input_price = Decimal(str(rate.input_price_per_million)) if rate else None
+    output_price = Decimal(str(rate.output_price_per_million)) if rate else None
+    cache_read_price = Decimal(str(rate.cache_read_price_per_million)) if rate and rate.cache_read_price_per_million is not None else None
     cost = None
-    currency = rate["currency"] if rate else profile["currency"]
     if rate and usage_known:
         cost = calculate_cost(normalized, input_price=input_price, output_price=output_price, cache_read_price=cache_read_price)
     with db_session() as db:
@@ -220,6 +230,7 @@ def record_model_request(*, provider: str, model: str, usage: Any, status: str) 
                 asset_id=context.get("asset_id", ""),
                 stage=context.get("stage", "unattributed"),
                 provider=provider,
+                provider_connection_id=connection_id,
                 model=model,
                 input_tokens=input_tokens,
                 cache_read_tokens=cache_read_tokens,

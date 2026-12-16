@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { toast } from "../../api";
-import { getBillingSettings, saveBillingSettings, type BillingSettings, type ModelRate, type BillingCatalog } from "../../api/alerts";
-import BillingModelPicker from "./BillingModelPicker.vue";
+import { getBillingSettings, saveSharedRates, type BillingSettings, type ModelRate, type BillingCatalog } from "../../api/alerts";
+import BillingModelPicker from "../alerts/BillingModelPicker.vue";
 import HelpTooltip from "../ui/HelpTooltip.vue";
 
 type RateDraft = Omit<ModelRate, "input_price_per_million" | "output_price_per_million" | "cache_read_price_per_million"> & { input_price_per_million: number | null | ""; output_price_per_million: number | null | ""; cache_read_price_per_million: number | null | "" };
-type BillingDraft = Omit<BillingSettings, "rates" | "daily_budget" | "monthly_budget"> & { rates: RateDraft[]; daily_budget: number | null | ""; monthly_budget: number | null | "" };
-const form = ref<BillingDraft>({ currency: "USD", daily_budget: null, monthly_budget: null, rates: [] });
+type BillingDraft = Pick<BillingSettings, "currency"> & { rates: RateDraft[] };
+const form = ref<BillingDraft>({ currency: "USD", rates: [] });
 const loading = ref(true);
 const loadFailed = ref(false);
 const saving = ref(false);
@@ -30,6 +30,7 @@ function apply(catalog: BillingCatalog) {
     if (rate.currency !== form.value.currency.toUpperCase()) {
       rate.input_price_per_million = null;
       rate.output_price_per_million = null;
+      rate.cache_read_price_per_million = null;
       manual(rate);
     }
     rate.currency = form.value.currency.toUpperCase();
@@ -54,10 +55,10 @@ async function save() {
   }
   saving.value = true;
   try {
-    const payload: BillingSettings = { currency, daily_budget: form.value.daily_budget === "" ? null : form.value.daily_budget, monthly_budget: form.value.monthly_budget === "" ? null : form.value.monthly_budget,
+    const payload: Pick<BillingSettings, "currency" | "rates"> = { currency,
       rates: form.value.rates.map((rate) => ({ ...rate, currency, model: rate.model.trim(), input_price_per_million: Number(rate.input_price_per_million), output_price_per_million: Number(rate.output_price_per_million), cache_read_price_per_million: rate.cache_read_price_per_million === "" ? null : rate.cache_read_price_per_million })) };
-    form.value = await saveBillingSettings(payload);
-    toast.success("费用与预算配置已保存");
+    form.value = await saveSharedRates(payload);
+    toast.success("共用费率已保存");
   } catch (error) { toast.error((error as Error).message); }
   finally { saving.value = false; }
 }
@@ -71,7 +72,7 @@ onMounted(load);
 <template>
   <section class="space-y-4 rounded-xl border border-slate-200 bg-white p-5 text-xs dark:border-slate-800 dark:bg-slate-900">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-1"><h2 class="text-sm font-semibold">Token 费率与预算预警</h2><HelpTooltip label="费率与预算说明" text="按服务商 API 地址和模型 ID 匹配费率，单价以每百万 token 计算。预算达到 80% 和 100% 时预警；修改费率只影响新调用。" /></div>
+      <div class="flex items-center gap-1"><h2 class="text-sm font-semibold">共用默认费率</h2><HelpTooltip label="共用费率说明" text="未配置专属费率时按 API 地址和模型 ID 匹配。修改费率只影响新调用。" /></div>
       <button type="button" :disabled="loading || loadFailed || saving" class="rounded-lg bg-slate-900 px-3 py-1.5 text-white disabled:opacity-50 dark:bg-sky-500 dark:text-slate-950" @click="save">{{ saving ? '保存中…' : '保存配置' }}</button>
     </div>
     <p v-if="loading" class="text-slate-400">加载配置中…</p>
@@ -79,8 +80,6 @@ onMounted(load);
     <template v-else>
       <div class="grid gap-3 md:grid-cols-3">
         <div class="space-y-1 text-slate-500"><div class="flex items-center gap-1"><label for="billing-currency">币种</label><HelpTooltip label="账单币种说明" text="更改币种不会换算现有单价，请按目标币种填写。" /></div><input id="billing-currency" v-model="form.currency" maxlength="3" placeholder="USD" class="w-full rounded-lg border border-slate-200 px-3 py-2 uppercase dark:border-slate-700 dark:bg-slate-950" @change="currencyChanged" /></div>
-        <label class="space-y-1 text-slate-500">每日预算（留空关闭）<input v-model.number="form.daily_budget" type="number" min="0" step="0.01" class="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950" /></label>
-        <label class="space-y-1 text-slate-500">每月预算（留空关闭）<input v-model.number="form.monthly_budget" type="number" min="0" step="0.01" class="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950" /></label>
       </div>
       <div class="flex flex-wrap items-center justify-between gap-2"><h3 class="font-semibold">模型单价（{{ form.rates.length }}/100）</h3><div class="flex gap-2"><BillingModelPicker :currency="form.currency.toUpperCase()" @apply="apply" /><button type="button" :disabled="form.rates.length >= 100" class="rounded-lg border border-slate-200 px-3 py-1.5 disabled:opacity-50 dark:border-slate-700" @click="form.rates.push(newRate())">手动添加</button></div></div>
       <p v-if="!form.rates.length" class="rounded-lg border border-dashed border-slate-200 p-4 text-center text-slate-400 dark:border-slate-700">尚未配置费率</p>

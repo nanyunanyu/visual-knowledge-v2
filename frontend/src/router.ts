@@ -9,6 +9,7 @@ import AiBatchDetailView from "./views/AiBatchDetailView.vue";
 import AiBatchHistoryView from "./views/AiBatchHistoryView.vue";
 import DeliveriesView from "./views/DeliveriesView.vue";
 import SettingsView from "./views/SettingsView.vue";
+import ModelsView from "./views/ModelsView.vue";
 import ModelCallsView from "./views/ModelCallsView.vue";
 import AlertsView from "./views/AlertsView.vue";
 
@@ -26,6 +27,7 @@ export const router = createRouter({
     { path: "/quality", component: ReviewView, props: { qualityOnly: true }, meta: { title: "质量门禁" } },
     { path: "/quality/:id", component: AssetDetailView, props: { qualityOnly: true }, meta: { title: "质量门禁确认" } },
     { path: "/deliveries", component: DeliveriesView, meta: { title: "交付打包" } },
+    { path: "/models", component: ModelsView, meta: { title: "模型管理" } },
     { path: "/model-calls", component: ModelCallsView, meta: { title: "模型调用记录" } },
     { path: "/alerts", component: AlertsView, meta: { title: "生产预警" } },
     { path: "/settings", component: SettingsView, meta: { title: "系统设置" } },

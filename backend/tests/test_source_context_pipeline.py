@@ -10,6 +10,7 @@ from alembic.config import Config
 from sqlalchemy import text
 
 from app import prompts
+from app.model_settings import Connection, ResolvedModel
 from app.assets.quality import inspect_image
 from app.assets.service import AssetEditInput, AssetFilters, edit_annotation, get_asset_detail, list_assets
 from app.collection.ingest import ingest_item_bytes
@@ -57,8 +58,8 @@ def collected_asset(isolated_env: Path) -> str:
 
 def _mock_models(monkeypatch: pytest.MonkeyPatch, replies: list[dict]) -> list[tuple[str, str]]:
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(vision, "_vision_model_settings", lambda: ("base", "key", "vision"))
-    monkeypatch.setattr(vision, "_audit_model_settings", lambda: ("base", "key", "audit", "low"))
+    monkeypatch.setattr(vision, "_vision_model_settings", lambda: ResolvedModel(Connection("test-vision", "Test vision", "https://example.org/v1", "key"), "vision", "high"))
+    monkeypatch.setattr(vision, "_audit_model_settings", lambda: ResolvedModel(Connection("test-audit", "Test audit", "https://example.org/v1", "key"), "audit", "low"))
     # Existing customized templates may omit the context_label placeholder.
     monkeypatch.setattr(prompts, "stored_overrides", lambda: {
         key: "CUSTOM_TEMPLATE" for key in ("vision_recognition", "vision_generation", "vision_audit")
@@ -217,8 +218,8 @@ def test_migration_roundtrip_preserves_assets_and_legacy_descriptions(collected_
 
 def _mock_default_prompt_models(monkeypatch: pytest.MonkeyPatch, replies: list[dict]) -> list[tuple[str, str]]:
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(vision, "_vision_model_settings", lambda: ("base", "key", "vision"))
-    monkeypatch.setattr(vision, "_audit_model_settings", lambda: ("base", "key", "audit", "low"))
+    monkeypatch.setattr(vision, "_vision_model_settings", lambda: ResolvedModel(Connection("test-vision", "Test vision", "https://example.org/v1", "key"), "vision", "high"))
+    monkeypatch.setattr(vision, "_audit_model_settings", lambda: ResolvedModel(Connection("test-audit", "Test audit", "https://example.org/v1", "key"), "audit", "low"))
     monkeypatch.setattr(prompts, "stored_overrides", lambda: {})
 
     def call(*args, **kwargs):

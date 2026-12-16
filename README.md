@@ -27,7 +27,7 @@ Production-grade multi-disciplinary visual knowledge collection, verification, A
    docker compose exec api alembic upgrade head
    docker compose exec api python -m app.commands.cli sync-collectors
    ```
-4. Open `http://127.0.0.1:18081` (configure LLM / VLM providers in **Settings**).
+4. Open `http://127.0.0.1:18081` (configure LLM / VLM providers in **Model management**).
 
 ## Production Server Deployment Notes
 
@@ -87,6 +87,14 @@ npm run build
 ```
 
 
+## 服务商与任务模型
+
+在侧栏的 **模型管理（/models）** 保存服务商连接，再拉取并勾选模型，或手动填写上游模型 ID。模型可登记类型、输入输出模态、工具与推理能力和上下文长度。Pi 使用所选模型的上下文长度安排输出与压缩。主 Agent、子 Agent、视觉和审核分别绑定模型并设置思考强度。审核可跟随视觉模型，思考强度也可单独设置。API Key 使用现有密钥文件加密，需随数据卷一同保留。
+
+保存任务绑定后可手动测试。Agent 测试验证工具调用和结果回传，视觉及审核用合成图片验证识图和 JSON 输出。结果展示实际使用的协议，连接、模型、密钥或思考强度变化后显示待验证。待验证或失败的状态仍允许任务运行。探索的网页搜索能力通过主 Agent 下方的专用检查验证。
+
+升级时自动显示已有模型配置。未被设置页接管的字段继续使用原数据库配置及 `.env` 默认值。新服务商与任务绑定沿用现有数据库表。连接费用所需的调用归属字段由迁移 `0010_connection_billing` 创建，升级后重建 API、worker、Pi Agent 和前端。旧模型设置的写入接口已迁移至 `/api/v1/settings/llm`。回滚到旧版本会回到升级前的配置，使用新设置页保存的绑定由新版本读取。
+
 ## 模型调用记录
 
 左侧 **模型调用记录（/model-calls）** 页面提供服务端分页检索，可按时间、服务商、模型、阶段、状态和站点筛选。新调用仅永久保存摘要：模型与服务商、阶段与操作、关联站点/资产/任务、状态、时间、耗时、HTTP 状态、Token、费用与单价快照、尝试链、图片元数据和最多 1000 字符的脱敏错误摘要。关键词搜索覆盖这些摘要字段；已有完整记录仍支持按原有正文搜索并在详情抽屉展开和复制。
@@ -99,7 +107,7 @@ npm run build
 
 ## 费率、预算与定时用量汇总
 
-在 **生产预警（/alerts）** 页面配置“生产异常规则配置”、“Token 费率与预算预警”和“定时用量汇总”。仪表盘的费率入口也指向此页；系统设置页仅保留模型、采集策略和提示词等配置。
+在 **生产预警（/alerts）** 页面配置生产异常规则、预算预警和定时用量汇总。模型单价在 **模型管理（/models）** 的模型详情及费率总览维护，仪表盘的费率入口也指向模型管理。
 
 ### 生产异常规则
 
@@ -116,7 +124,9 @@ npm run build
 
 ### 模型与单价
 
-“获取模型”选择已保存的 Agent／视觉／审核连接，审核连接沿用原有视觉模型回退规则。服务端获取模型列表和价格，API Key 不返回浏览器。当前服务商价格适配支持 OpenRouter 的 pricing.prompt／pricing.completion；缺少服务商价格时，从 LiteLLM 公开目录按完整模型 ID 精确匹配 USD 参考价，不猜测模型别名。输入／输出价格均转换为每百万 token 单价；缓存读取价可手动填写，留空时沿用输入价。公开目录缓存一小时，网络超时十秒。
+可为同地址、同上游模型的不同服务商连接单独定价。新调用优先匹配当前连接的专属价，其次使用按 API 地址与模型 ID 匹配的共用默认价。计费币种变更时，原币种专属价保留，待按新币种重新确认。模型调用记录可按连接筛选，历史费用沿用原快照。
+
+“获取模型”可选择任意已保存密钥的服务商连接。服务端拉取上游目录并补入本地手动添加的模型，API Key 不返回浏览器。当前服务商价格适配支持 OpenRouter 的 pricing.prompt／pricing.completion；缺少服务商价格时，从 LiteLLM 公开目录按完整模型 ID 精确匹配 USD 参考价，不猜测模型别名。输入／输出价格均转换为每百万 token 单价；缓存读取价可手动填写，留空时沿用输入价。公开目录缓存一小时，网络超时十秒。
 
 结果勾选后才添加到表单，按服务商 API 地址与模型 ID 去重，已有手动费率保留。价格缺失时留空并在保存前要求补齐，不能自动按零计费。币种不一致时在获取结果中展示参考价，添加到表单后需手动填写目标币种单价，不自动换汇。自动价格记录来源、获取时间和参考价标识；手动修改后标记为手动配置。修改价格只影响新调用，历史费用使用调用时的价格快照。
 
@@ -138,7 +148,7 @@ docker compose run --rm migrations
 docker compose up -d api collector vision maintenance notifications beat frontend
 ```
 
-迁移 0004_usage_reports 新增汇总投递表及其索引；迁移 0005_cached_token_billing 增加缓存读取 token 与价格快照字段；迁移 0008_model_call_logs 新增模型调用审计记录。两者均保留已有费率、SMTP 密码密文和历史调用费用。无需新增环境变量。运行定时汇总需要 maintenance、beat、notifications 三个服务在线。
+迁移 0004_usage_reports 新增汇总投递表及其索引；迁移 0005_cached_token_billing 增加缓存读取 token 与价格快照字段；迁移 0008_model_call_logs 新增模型调用审计记录，0010_connection_billing 补充调用归属。这些迁移均保留已有费率、SMTP 密码密文和历史调用费用。无需新增环境变量。运行定时汇总需要 maintenance、beat、notifications 三个服务在线。
 
 ### 模块及文件清单
 

@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 import pytest
 from sqlalchemy import select
 
+from app import model_settings
 from app.db import db_session
 from app.db.models import ModelUsage
 from app.db.models import ModelCallLog
@@ -16,6 +17,7 @@ from app.errors import BusinessError
 from app.jobs.repository import LeaseLost
 from app.llm import agent as llm_agent
 from app.llm import client as llm_client
+from app.llm import checks
 from app.vision import service as vision_svc
 
 
@@ -44,48 +46,54 @@ def test_audit_model_test_falls_back_on_not_implemented_and_caches_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[tuple[str, dict]] = []
+    image_url, colors = checks._test_image()
+    monkeypatch.setattr(checks, "_test_image", lambda: (image_url, colors))
 
     def fake_open_url(req, timeout: int):
         body = json.loads(req.data.decode("utf-8"))
         seen.append((req.full_url, body))
         if req.full_url.endswith("/responses"):
             raise _http_error(req.full_url, 500, "not implemented (request id: 20261214075140512881728HO3gb1od)")
+        event = {"choices": [{"delta": {"content": json.dumps({"colors": colors})}}]}
         sse = (
-            'data: {"choices":[{"delta":{"content":"{\\"ok\\": true}"}}]}\n\n'
+            f"data: {json.dumps(event)}\n\n"
             'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":8}}\n\n'
             "data: [DONE]\n\n"
         ).encode("utf-8")
         return _FakeHTTPResponse(sse, content_type="text/event-stream")
 
     monkeypatch.setattr(llm_client, "_open_url", fake_open_url)
-
-    payload = llm_client.ModelTestInput(
-        base_url="https://relay.example.com/v1",
-        api_key="sk-test-opus",
-        model="claude-opus-4-5",
-        reasoning_effort="high",
-    )
-    first = llm_client.test_model_config("audit", payload)
+    state = model_settings.save_provider(None, model_settings.ProviderInput(
+        revision=0, name="Relay", base_url="https://relay.example.com/v1", api_key="sk-test-opus",
+    ))
+    pid = state["saved_provider_id"]
+    model = model_settings.ModelDetails(upstream_id="claude-opus-4-5")
+    state = model_settings.save_models(pid, model_settings.ModelsInput(revision=state["revision"], add=[model]))
+    state = model_settings.save_binding("audit", model_settings.BindingInput(
+        revision=state["revision"], model_id=model_settings.model_id(pid, model.upstream_id), reasoning_effort="high",
+    ))
+    revision = state["revision"]
+    first = checks.run("audit", revision)["bindings"]["audit"]["check"]
     assert first["ok"] is True
-    assert "Chat Completions 兼容" in first["message"]
+    assert first["protocols"] == ["responses", "chat_completions"]
     assert len(seen) == 2
     assert seen[0][0] == "https://relay.example.com/v1/responses"
     assert seen[1][0] == "https://relay.example.com/v1/chat/completions"
 
     chat_body = seen[1][1]
     assert chat_body["model"] == "claude-opus-4-5"
-    assert chat_body["max_tokens"] == 500
+    assert chat_body["max_tokens"] == 2048
     assert chat_body["reasoning_effort"] == "high"
     assert chat_body["stream"] is True
     assert chat_body["stream_options"] == {"include_usage": True}
     assert "store" not in chat_body
     parts = chat_body["messages"][0]["content"]
-    assert parts[0] == {"type": "text", "text": 'Reply strictly with JSON: {"ok": true}'}
+    assert parts[0]["type"] == "text" and "colors" in parts[0]["text"]
     assert parts[1]["type"] == "image_url"
     assert parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
     # Second call uses cached endpoint preference directly.
-    second = llm_client.test_model_config("audit", payload)
+    second = checks.run("audit", revision)["bindings"]["audit"]["check"]
     assert second["ok"] is True
     assert len(seen) == 3
     assert seen[2][0] == "https://relay.example.com/v1/chat/completions"
@@ -150,12 +158,10 @@ def test_model_catalog_get_is_not_added_to_audit_or_billing(
         return _FakeHTTPResponse(b'{"data":[{"id":"model-a"}]}')
 
     monkeypatch.setattr(llm_client, "_open_url", fake_open_url)
-    result = llm_client.list_models(
-        "agent",
-        llm_client.ModelLookupInput(base_url="https://relay.example.com/v1", api_key="sk-key"),
-    )
+    provider, models = llm_client.provider_catalog("https://relay.example.com/v1", "sk-key")
 
-    assert result == {"models": [{"id": "model-a"}]}
+    assert provider == "https://relay.example.com/v1"
+    assert models == [{"id": "model-a"}]
     assert seen == ["https://relay.example.com/v1/models"]
     with db_session() as db:
         assert db.scalar(select(ModelCallLog.id)) is None

@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .. import config
+from .. import model_settings
 from ..collection import sandbox_client, preparation
 from ..errors import BusinessError
 from ..usage import model_call_chain, usage_context
@@ -324,21 +324,17 @@ def run_structured_prompt(
     model_role: str = "main",
     max_output_tokens: int = 8000,
 ) -> dict[str, Any]:
-    prof = config.profile("agent")
-    if not prof["api_key"]:
-        raise BusinessError(503, "请先配置 Agent API Key")
-    model = prof["main_agent_model"] if model_role == "main" else (prof["sub_agent_model"] or prof["main_agent_model"])
-    if not model:
-        raise BusinessError(503, "请先配置 Agent 模型 ID")
-    base = config.provider_base_url(prof["base_url"])
+    role = "main" if model_role == "main" else "sub"
+    target = model_settings.resolve(role)
+    conn = target.require_connection(role)
     body = {
-        "model": model,
+        "model": target.upstream_id,
         "input": prompt,
         "tools": [],
         "tool_choice": "none",
         "store": False,
         "max_output_tokens": max_output_tokens,
-        "reasoning": {"effort": config.agent_reasoning_effort()},
+        "reasoning": {"effort": target.reasoning_effort},
         "text": {
             "format": {
                 "type": "json_schema",
@@ -348,8 +344,8 @@ def run_structured_prompt(
             }
         },
     }
-    with usage_context(stage="source_import"):
-        res = llm_client.responses_request_with_fallback(base, prof["api_key"], f"Agent {schema_name}", body, timeout=120)
+    with usage_context(stage="source_import", connection=conn):
+        res = llm_client.responses_request_with_fallback(conn.base_url, conn.api_key, f"Agent {schema_name}", body, timeout=120)
     ans = llm_client.response_answer(res)
     if not ans:
         raise BusinessError(502, "Agent 未返回结构化结果")

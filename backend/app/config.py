@@ -123,7 +123,7 @@ def audit_reasoning_effort() -> str:
     return val if val in AGENT_REASONING_EFFORTS else ""
 
 
-def profile(kind: str) -> dict[str, str]:
+def profile(kind: str, *, stored: dict[str, str] | None = None) -> dict[str, str]:
     defaults: dict[str, dict[str, str]] = {
         "agent": {
             "base_url": os.getenv("AGENT_API_BASE_URL", "https://api.openai.com/v1"),
@@ -140,9 +140,10 @@ def profile(kind: str) -> dict[str, str]:
         },
     }
     res = defaults[kind].copy()
-    with db_session() as db:
-        rows = db.scalars(select(AppSetting).where(AppSetting.key.like(f"{kind}.%"))).all()
-        stored = {r.key: r.value for r in rows}
+    if stored is None:
+        with db_session() as db:
+            rows = db.scalars(select(AppSetting).where(AppSetting.key.like(f"{kind}.%"))).all()
+            stored = {r.key: r.value for r in rows}
     for key in list(res):
         if f"{kind}.{key}" in stored:
             res[key] = stored[f"{kind}.{key}"]
@@ -150,15 +151,19 @@ def profile(kind: str) -> dict[str, str]:
     encrypted = stored.get(f"{kind}.api_key_ciphertext", "")
     env_key = {"agent": "AGENT_API_KEY", "vision": "VISION_API_KEY", "audit": "AUDIT_API_KEY"}[kind]
     if encrypted:
-        try:
-            res["api_key"] = settings_cipher().decrypt(encrypted.encode()).decode()
-        except Exception:
-            res["api_key"] = ""
+        res["api_key"] = decrypt_provider_key(encrypted)
     elif not overridden:
         res["api_key"] = os.getenv(env_key, "")
     else:
         res["api_key"] = ""
     return res
+
+
+def decrypt_provider_key(ciphertext: str) -> str:
+    try:
+        return settings_cipher().decrypt(ciphertext.encode()).decode()
+    except Exception:
+        return ""
 
 
 def effective_audit_profile() -> dict[str, Any]:
@@ -215,15 +220,14 @@ def public_profile(kind: str) -> dict[str, Any]:
     return out
 
 
-def redact_secrets(value: str) -> str:
-    secrets = [os.getenv("AGENT_API_KEY", ""), os.getenv("VISION_API_KEY", ""), os.getenv("AUDIT_API_KEY", "")]
-    for kind in ("agent", "vision", "audit"):
-        try:
-            sec = profile(kind)["api_key"]
-            if sec:
-                secrets.append(sec)
-        except Exception:
-            pass
+def redact_secrets(value: str, *request_keys: str) -> str:
+    from . import model_settings
+
+    secrets = [*request_keys, *(os.getenv(name, "") for name in ("AGENT_API_KEY", "VISION_API_KEY", "AUDIT_API_KEY"))]
+    try:
+        secrets.extend(model_settings.saved_secrets())
+    except Exception:
+        pass
     for sec in sorted(set(filter(None, secrets)), key=len, reverse=True):
         value = value.replace(sec, "[REDACTED]")
     return value

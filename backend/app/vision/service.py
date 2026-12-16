@@ -12,7 +12,7 @@ from typing import Any, Literal
 from PIL import Image
 from sqlalchemy import case, select, update
 
-from .. import config, constants, jobs, prompts
+from .. import config, constants, jobs, model_settings, prompts
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Asset, AssetAnnotation, AssetEvent, AssetSourceContext, Site
 from ..errors import BusinessError
@@ -64,18 +64,16 @@ def _encode_asset_image(storage_key: str, *, edge: int, quality: int) -> str:
     return _encode_image_bytes(get_storage().read_bytes(storage_key), edge=edge, quality=quality)
 
 
-def _vision_model_settings() -> tuple[str, str, str]:
-    prof = config.profile("vision")
-    if not prof["api_key"] or not prof["model"]:
-        raise BusinessError(503, "请先在设置页配置视觉模型")
-    return config.provider_base_url(prof["base_url"]), prof["api_key"], prof["model"]
+def _vision_model_settings() -> model_settings.ResolvedModel:
+    target = model_settings.resolve("vision")
+    target.require_connection("vision")
+    return target
 
 
-def _audit_model_settings() -> tuple[str, str, str, str]:
-    eff = config.effective_audit_profile()
-    if not eff["_api_key"] or not eff["effective_model"]:
-        raise BusinessError(503, "请先在设置页配置审核模型或视觉模型")
-    return config.provider_base_url(eff["effective_base_url"]), eff["_api_key"], eff["effective_model"], eff["effective_reasoning_effort"]
+def _audit_model_settings() -> model_settings.ResolvedModel:
+    target = model_settings.resolve("audit")
+    target.require_connection("audit")
+    return target
 
 
 @model_call_chain()
@@ -316,13 +314,13 @@ def _asset_context(asset: Asset, ann: AssetAnnotation) -> dict[str, Any]:
 def _run_screening_encoded(
     encoded: str,
     context: dict[str, Any],
-    settings: tuple[str, str, str],
+    settings: model_settings.ResolvedModel,
     *,
     usage_asset_id: str = "",
     usage_site_id: str = "",
     unbiased_retry: bool = False,
 ) -> dict[str, Any]:
-    base, api_key, model = settings
+    conn = settings.require_connection("vision")
     retry_note = f"\n{prompts.VISION_RECOGNITION_UNBIASED_RETRY_NOTE}" if unbiased_retry else ""
     prompt = prompts.render_prompt(
         "vision_recognition",
@@ -332,8 +330,8 @@ def _run_screening_encoded(
     prompt += prompt_context(context)
     usage: dict[str, Any] = {}
     try:
-        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="recognition"):
-            res = _call_vision_responses(base, api_key, model, config.vision_reasoning_effort(), "视觉初筛", prompt, encoded, 16384, usage)
+        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="recognition", connection=conn):
+            res = _call_vision_responses(conn.base_url, conn.api_key, settings.upstream_id, settings.reasoning_effort, "视觉初筛", prompt, encoded, 16384, usage)
         parsed = _parse_json_dict(res)
         rel = str(parsed.get("relevance") or "").strip()
         if rel not in {"related", "unrelated", "uncertain"}:
@@ -365,7 +363,7 @@ def _run_screening_encoded(
 def _run_screening_with_fallback(
     encoded: str,
     context: dict[str, Any],
-    settings: tuple[str, str, str],
+    settings: model_settings.ResolvedModel,
     *,
     usage_asset_id: str = "",
     usage_site_id: str = "",
@@ -401,7 +399,7 @@ def _run_screening_with_fallback(
     return {**retry, "fallback_reclassified": retry.get("relevance") == "related"}
 
 
-def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str, str]) -> dict[str, Any]:
+def _run_screening(asset: Asset, ann: AssetAnnotation, settings: model_settings.ResolvedModel) -> dict[str, Any]:
     encoded = _encode_asset_image(asset.storage_key, edge=1024, quality=78)
     return _run_screening_with_fallback(
         encoded,
@@ -416,7 +414,7 @@ def _run_screening(asset: Asset, ann: AssetAnnotation, settings: tuple[str, str,
 def _run_generation_encoded(
     encoded: str,
     context: dict[str, Any],
-    settings: tuple[str, str, str],
+    settings: model_settings.ResolvedModel,
     *,
     subject: str,
     image_type: str,
@@ -424,7 +422,7 @@ def _run_generation_encoded(
     usage_asset_id: str = "",
     usage_site_id: str = "",
 ) -> dict[str, Any]:
-    base, api_key, model = settings
+    conn = settings.require_connection("vision")
     classification = json.dumps({"学科": subject, "图像类型": image_type or "专业图像"}, ensure_ascii=False)
     gen_suffix = '\n只返回 JSON：{"supported":true|false,"image_issue":"","knowledge_point":"...","image_evidence":"...","explanation":"...","reason":"supported为false时必填不足以生成知识点的原因","source_description_status":"missing|unassessed|helpful|limited|rejected","source_description_reason":"..."}'
     base_prompt = prompts.render_prompt(
@@ -448,12 +446,12 @@ def _run_generation_encoded(
     usage: dict[str, Any] = {}
     problem: _DraftProblem | None = None
     for attempt in range(2):
-        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="audit_fix" if fix_context else "generation"):
+        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="audit_fix" if fix_context else "generation", connection=conn):
             res = _call_vision_responses(
-                base,
-                api_key,
-                model,
-                config.vision_reasoning_effort(),
+                conn.base_url,
+                conn.api_key,
+                settings.upstream_id,
+                settings.reasoning_effort,
                 "知识点修正" if fix_context else "知识点生成",
                 active_prompt,
                 encoded,
@@ -501,7 +499,7 @@ def _run_generation_encoded(
 def _run_generation(
     asset: Asset,
     ann: AssetAnnotation,
-    settings: tuple[str, str, str],
+    settings: model_settings.ResolvedModel,
     *,
     subject: str,
     image_type: str,
@@ -525,12 +523,12 @@ def _run_audit_encoded(
     encoded: str,
     context: dict[str, Any],
     annotation: dict[str, Any],
-    settings: tuple[str, str, str, str],
+    settings: model_settings.ResolvedModel,
     *,
     usage_asset_id: str = "",
     usage_site_id: str = "",
 ) -> dict[str, Any]:
-    base, api_key, model, effort = settings
+    conn = settings.require_connection("audit")
     classification = json.dumps({"大类": annotation["discipline"], "学科": annotation["subfield"], "图像类型": annotation["image_type"]}, ensure_ascii=False)
     ann_payload: dict[str, Any] = {"knowledge_point": annotation["knowledge_point"], "description": annotation["description"]}
     image_issue = normalize_image_issue(annotation.get("image_issue"))
@@ -548,8 +546,8 @@ def _run_audit_encoded(
     prompt += prompt_context(context)
     usage: dict[str, Any] = {}
     try:
-        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="audit"):
-            res = _call_vision_responses(base, api_key, model, effort, "模型审核", prompt, encoded, 16384, usage)
+        with usage_context(site_id=usage_site_id, asset_id=usage_asset_id, stage="audit", connection=conn):
+            res = _call_vision_responses(conn.base_url, conn.api_key, settings.upstream_id, settings.reasoning_effort, "模型审核", prompt, encoded, 16384, usage)
         parsed = _parse_json_dict(res)
         out = _accept_audit(parsed)
         return out
@@ -559,7 +557,7 @@ def _run_audit_encoded(
         raise BusinessError(502, f"模型审核结果解析失败：{exc}") from exc
 
 
-def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], settings: tuple[str, str, str, str]) -> dict[str, Any]:
+def _run_audit(asset: Asset, ann: AssetAnnotation, annotation: dict[str, str], settings: model_settings.ResolvedModel) -> dict[str, Any]:
     encoded = _encode_asset_image(asset.storage_key, edge=1600, quality=88)
     context = _effective_subject_context(_asset_context(asset, ann), detected_subject=str(annotation.get("subfield") or ""))
     return _run_audit_encoded(
@@ -644,7 +642,7 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
                     ann.audit_summary = audit_res["summary"]
                     ann.audit_issues_json = audit_res["blocking_issues"]
                     ann.audit_fix_instruction = audit_res["fix_instruction"]
-                    ann.audit_model = aud_settings[2]
+                    ann.audit_model = aud_settings.upstream_id
                     ann.audit_attempts += 1
                     ann.audited_at = utcnow()
                     ann.audited_content_hash = c_hash
@@ -834,7 +832,7 @@ def process_asset_pipeline(asset_id: str, *, mode: Literal["pipeline", "generate
         ann.audit_summary = audit_res["summary"]
         ann.audit_issues_json = audit_res["blocking_issues"]
         ann.audit_fix_instruction = audit_res["fix_instruction"]
-        ann.audit_model = aud_settings[2]
+        ann.audit_model = aud_settings.upstream_id
         ann.audit_attempts += attempts
         ann.audited_at = utcnow()
         ann.audited_content_hash = c_hash

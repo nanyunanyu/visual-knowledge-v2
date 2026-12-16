@@ -2,7 +2,7 @@
 import { onMounted, ref } from "vue";
 import { api, toast, type Data } from "../api";
 import AlertEmailSettings from "../components/alerts/AlertEmailSettings.vue";
-import BillingSettingsCard from "../components/alerts/BillingSettingsCard.vue";
+import BudgetSettingsCard from "../components/alerts/BudgetSettingsCard.vue";
 import UsageReportSettings from "../components/alerts/UsageReportSettings.vue";
 import AlertList from "../components/alerts/AlertList.vue";
 import ProductionAlertRulesSettings from "../components/alerts/ProductionAlertRulesSettings.vue";
@@ -34,7 +34,7 @@ onMounted(load);
     </div>
     <AlertList :items="items" @changed="load" />
     <ProductionAlertRulesSettings />
-    <BillingSettingsCard />
+    <BudgetSettingsCard />
     <UsageReportSettings ref="reportSettings" />
     <AlertEmailSettings @saved="reportSettings?.refreshReadiness()" />
   </div>

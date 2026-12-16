@@ -6,10 +6,10 @@ import DataTableContainer from "../components/ui/DataTableContainer.vue";
 import StatusBadge from "../components/ui/StatusBadge.vue";
 import ModelCallDrawer from "../components/modelCalls/ModelCallDrawer.vue";
 
-const emptyFilters = (): CallFilters => ({ start: "", end: "", provider: "", model: "", stage: "", status: "", site_id: "", q: "" });
+const emptyFilters = (): CallFilters => ({ start: "", end: "", provider: "", provider_connection_id: "", model: "", stage: "", status: "", site_id: "", q: "" });
 const draft = ref(emptyFilters());
 const filters = ref(emptyFilters());
-const options = ref<FilterOptions>({ providers: [], models: [], stages: [], sites: [] });
+const options = ref<FilterOptions>({ providers: [], connections: [], models: [], stages: [], sites: [] });
 const items = ref<ModelCall[]>([]);
 const total = ref(0);
 const page = ref(1);
@@ -60,6 +60,7 @@ onMounted(refresh);
     <form class="filters-grid grid gap-2 rounded-xl border border-slate-200 bg-white p-3 text-xs dark:border-slate-800 dark:bg-slate-900" @submit.prevent="search">
       <label class="space-y-0.5"><span class="text-[11px] text-slate-500">开始时间（含）</span><input v-model="draft.start" aria-label="开始时间" type="datetime-local" class="field" /></label>
       <label class="space-y-0.5"><span class="text-[11px] text-slate-500">结束时间（不含）</span><input v-model="draft.end" aria-label="结束时间" type="datetime-local" class="field" /></label>
+      <label class="space-y-0.5"><span class="text-[11px] text-slate-500">服务商连接</span><select v-model="draft.provider_connection_id" class="field"><option value="">全部连接</option><option v-for="conn in options.connections" :key="conn.id" :value="conn.id">{{ conn.name }}</option></select></label>
       <label class="space-y-0.5"><span class="text-[11px] text-slate-500">服务商</span><select v-model="draft.provider" class="field"><option value="">全部服务商</option><option v-for="provider in options.providers" :key="provider" :value="provider">{{ provider }}</option></select></label>
       <label class="space-y-0.5"><span class="text-[11px] text-slate-500">模型</span><select v-model="draft.model" class="field"><option value="">全部模型</option><option v-for="model in options.models" :key="model" :value="model">{{ model }}</option></select></label>
       <label class="space-y-0.5"><span class="text-[11px] text-slate-500">阶段</span><select v-model="draft.stage" class="field"><option value="">全部阶段</option><option v-for="stage in options.stages" :key="stage" :value="stage">{{ stageLabel(stage) }}</option></select></label>
@@ -77,7 +78,7 @@ onMounted(refresh);
           <tr v-else-if="!items.length"><td colspan="8" class="p-8 text-center text-slate-500">{{ error ? '加载失败，请重试' : '暂无匹配的模型调用记录' }}</td></tr>
           <tr v-for="entry in loading ? [] : items" :key="entry.id" class="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60" @click="selectedId = entry.id">
             <td class="p-3">{{ callDate(entry.started_at) }}<div class="mt-1 text-slate-400">#{{ entry.id }}</div></td>
-            <td class="max-w-xs p-3"><div class="truncate font-medium" :title="entry.model">{{ entry.model }}</div><div class="mt-1 truncate text-slate-500" :title="entry.provider">{{ entry.provider }}</div><div class="mt-1 text-slate-500">{{ stageLabel(entry.stage) }}</div></td>
+            <td class="max-w-xs p-3"><div class="truncate font-medium" :title="entry.model">{{ entry.model }}</div><div class="mt-1 truncate text-slate-500" :title="entry.provider">{{ entry.provider_connection_name || entry.provider }}</div><div class="mt-1 text-slate-500">{{ stageLabel(entry.stage) }}</div></td>
             <td class="max-w-40 truncate p-3" :title="entry.site_id">{{ entry.site_name || entry.site_id || '—' }}<div v-if="entry.asset_id" class="mt-1 truncate text-slate-500">{{ entry.asset_id }}</div></td>
             <td class="p-3"><StatusBadge v-bind="callStatus[entry.status]" /><div class="mt-1 text-slate-500">{{ callDuration(entry.duration_ms) }} · HTTP {{ entry.http_status ?? '—' }}</div></td>
             <td class="p-3 tabular-nums">{{ entry.usage_known ? `${entry.input_tokens.toLocaleString()} / ${entry.output_tokens.toLocaleString()}` : '未知' }}<div v-if="entry.cache_read_tokens" class="mt-1 text-slate-500">缓存读取 {{ entry.cache_read_tokens.toLocaleString() }}</div></td>

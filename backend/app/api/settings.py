@@ -1,12 +1,14 @@
 """Discovery and configuration routes."""
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 
-from .. import config, prompts
+from .. import config, model_settings, prompts
+from ..billing import connection_rates
 from ..collection import sandbox_client
 from ..discovery import service as discovery_svc
-from ..llm import client as llm_client
+from ..errors import BusinessError
+from ..llm import checks
 from ..usage import BillingSettingsInput, billing_settings, save_billing_settings
 
 router = APIRouter(prefix="/api/v1")
@@ -35,9 +37,7 @@ def check_discovery_search():
 @router.get("/settings")
 def get_settings():
     return {
-        "agent": config.public_profile("agent"),
-        "vision": config.public_profile("vision"),
-        "audit": config.public_profile("audit"),
+        **model_settings.legacy_status(),
         "collector": config.collector_options(),
         "discovery": discovery_svc.discovery_config(),
         "billing": billing_settings(),
@@ -46,19 +46,72 @@ def get_settings():
     }
 
 
+@router.get("/settings/llm")
+def get_model_settings():
+    return model_settings.load().public()
+
+
+@router.post("/settings/llm/providers", status_code=201)
+def add_provider(payload: model_settings.ProviderInput):
+    return model_settings.save_provider(None, payload)
+
+
+@router.patch("/settings/llm/providers/{provider_id}")
+def update_provider(provider_id: str, payload: model_settings.ProviderInput):
+    return model_settings.save_provider(provider_id, payload)
+
+
+@router.delete("/settings/llm/providers/{provider_id}")
+def delete_provider(provider_id: str, payload: model_settings.Revision):
+    return model_settings.delete_provider(provider_id, payload)
+
+
+@router.post("/settings/llm/providers/{provider_id}/catalog")
+def fetch_provider_models(provider_id: str):
+    return checks.fetch_catalog(provider_id)
+
+
+@router.put("/settings/llm/providers/{provider_id}/models")
+def save_provider_models(provider_id: str, payload: model_settings.ModelsInput):
+    return model_settings.save_models(provider_id, payload)
+
+
+@router.put("/settings/llm/bindings/{role}")
+def save_model_binding(role: model_settings.Role, payload: model_settings.BindingInput):
+    return model_settings.save_binding(role, payload)
+
+
+@router.post("/settings/llm/checks/{role}")
+def check_task_model(role: model_settings.Role, payload: model_settings.Revision):
+    return checks.run(role, payload.revision)
+
+
+@router.get("/settings/llm/rates")
+def list_connection_rates():
+    return connection_rates.list_rates()
+
+
+@router.get("/settings/llm/rates/{provider_id}/{model_id}")
+def get_connection_rate(provider_id: str, model_id: str):
+    return connection_rates.get_rate(provider_id, model_id)
+
+
+@router.put("/settings/llm/rates/{provider_id}/{model_id}")
+def put_connection_rate(provider_id: str, model_id: str, payload: connection_rates.SaveRateInput):
+    return connection_rates.save_rate(provider_id, model_id, payload)
+
+
+@router.delete("/settings/llm/rates/{provider_id}/{model_id}", status_code=204)
+def delete_connection_rate(provider_id: str, model_id: str, payload: connection_rates.RateRevision):
+    connection_rates.delete_rate(provider_id, model_id, payload)
+    return Response(status_code=204)
+
+
 @router.post("/settings/agent")
-def save_agent(payload: config.AgentSettingsInput):
-    return config.save_profile("agent", payload)
-
-
 @router.post("/settings/vision")
-def save_vision(payload: config.VisionSettingsInput):
-    return config.save_profile("vision", payload)
-
-
 @router.post("/settings/audit")
-def save_audit(payload: config.AuditSettingsInput):
-    return config.save_audit_profile(payload)
+def legacy_model_write():
+    raise BusinessError(410, "模型配置已迁移，请使用 /api/v1/settings/llm 下的接口")
 
 
 @router.post("/settings/collector")
@@ -72,13 +125,11 @@ def save_billing(payload: BillingSettingsInput):
 
 
 @router.post("/settings/{kind}/models")
-def fetch_models(kind: str, payload: llm_client.ModelLookupInput):
-    return llm_client.list_models(kind, payload)
-
-
 @router.post("/settings/{kind}/test")
-def test_model(kind: str, payload: llm_client.ModelTestInput):
-    return llm_client.test_model_config(kind, payload)
+def legacy_model_action(kind: str):
+    if kind not in {"agent", "vision", "audit"}:
+        raise BusinessError(404, "未知模型类型")
+    return legacy_model_write()
 
 
 @router.post("/settings/prompts")

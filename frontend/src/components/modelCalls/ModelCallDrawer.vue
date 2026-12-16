@@ -55,7 +55,10 @@ async function copy(value: string) {
             <div class="mb-4 flex flex-wrap items-center justify-between gap-3"><h2 class="font-semibold">调用概要</h2><StatusBadge v-bind="callStatus[detail.status]" /></div>
             <dl class="grid grid-cols-[5rem_1fr] gap-x-4 gap-y-2 break-all">
               <dt class="text-slate-500">模型</dt><dd>{{ detail.model }}</dd>
-              <dt class="text-slate-500">服务商</dt><dd>{{ detail.provider }}</dd>
+              <template v-if="detail.provider_connection_id">
+                <dt class="text-slate-500">服务商连接</dt><dd>{{ detail.provider_connection_name || detail.provider_connection_id }}</dd>
+              </template>
+              <dt class="text-slate-500">服务商地址</dt><dd>{{ detail.provider }}</dd>
               <dt class="text-slate-500">请求地址</dt><dd>{{ detail.endpoint }}</dd>
               <dt class="text-slate-500">阶段 / 操作</dt><dd>{{ stageLabel(detail.stage) }} / {{ detail.action }}</dd>
               <dt class="text-slate-500">关联资源</dt><dd><router-link v-if="detail.site_id" :to="`/sites/${detail.site_id}`" class="mr-3 text-sky-600">{{ detail.site_name || detail.site_id }}</router-link><router-link v-if="detail.asset_id" :to="`/review/${detail.asset_id}`" class="text-sky-600">资产 {{ detail.asset_id }}</router-link><span v-if="!detail.site_id && !detail.asset_id">—</span></dd>

@@ -1,6 +1,5 @@
 """Versioned WebSocket adapter to the isolated Pi agent process."""
 from __future__ import annotations
-import hashlib
 import json
 import os
 import secrets
@@ -11,7 +10,8 @@ import time
 from typing import Any
 
 import websockets.sync.client
-from .. import config
+from .. import config, model_settings
+from ..billing.connection_rates import effective_rate
 from ..errors import BusinessError
 from ..jobs import repository as job_repo
 from ..usage import model_call_chain, usage_context
@@ -60,24 +60,20 @@ class PiTaskClient:
         token = os.getenv("PI_AGENT_TOKEN", "")
         if not endpoint or not token:
             raise BusinessError(503, "Pi Agent 服务未配置")
-        prof = config.profile("agent")
-        self.base = config.provider_base_url(prof["base_url"])
-        self.api_key = prof["api_key"]
-        self.model = prof["sub_agent_model"] if model_role == "sub" else prof["main_agent_model"]
-        self.model = self.model or prof["main_agent_model"] or prof["sub_agent_model"]
-        self.model_role = model_role
-        if not self.api_key or not self.model:
-            raise BusinessError(503, "请先配置 Agent API Key 和模型")
+        self.model_role = "sub" if model_role == "sub" else "main"
+        target = model_settings.resolve(self.model_role, pi=True)
+        conn = target.require_connection(self.model_role)
+        self.connection = conn
+        self.base, self.api_key, self.model = conn.base_url, conn.api_key, target.upstream_id
         self.toolbox, self.stage, self.schema_name, self.schema = toolbox, stage, schema_name, schema
         self.include_test_script, self.max_turns = include_test_script, max_turns
         self.session_key = f"{preparation_id}:{stage}"
-        self.fingerprint = hashlib.sha256(json.dumps([self.base, self.model, self.api_key], separators=(",", ":")).encode()).hexdigest()
-        from ..usage import billing_settings
-        bill = billing_settings()
+        self.fingerprint = target.fingerprint
         provider = llm_client.usage_provider(self.base)
-        rate = next((r for r in bill["rates"] if r["provider"] == provider and r["model"] == self.model), None)
-        prompt_cache, cost = _safe_model_cache(self.model, rate)
-        self.model_config = {"id": self.model, "context_window": 272000, "cost": cost, "prompt_cache": prompt_cache}
+        rate, _ = effective_rate(provider, self.model, conn.id)
+        prompt_cache, cost = _safe_model_cache(self.model, rate.model_dump() if rate else None)
+        context_window = target.details.context_length if target.details else None
+        self.model_config = {"id": self.model, "context_window": context_window or 272000, "cost": cost, "prompt_cache": prompt_cache}
         if prompt_cache:
             self.model_config["prompt_cache"]["long"] = prompt_cache["short"]
         self.socket = websockets.sync.client.connect(endpoint.rstrip("/") + "/v1/agent", additional_headers={"Authorization": f"Bearer {token}"}, open_timeout=10, close_timeout=2, max_size=MAX_FRAME_BYTES)
@@ -108,11 +104,8 @@ class PiTaskClient:
     def _watch_configuration(self):
         while not self.stop_watcher.wait(5):
             try:
-                prof = config.profile("agent")
-                model = prof["sub_agent_model"] if self.model_role == "sub" else prof["main_agent_model"]
-                model = model or prof["main_agent_model"] or prof["sub_agent_model"]
-                fingerprint = hashlib.sha256(json.dumps([config.provider_base_url(prof["base_url"]), model, prof["api_key"]], separators=(",", ":")).encode()).hexdigest()
-                if fingerprint != self.fingerprint:
+                target = model_settings.resolve(self.model_role, pi=True)
+                if target.fingerprint != self.fingerprint:
                     with self.lock:
                         self.socket.send(_frame("invalidate", secrets.token_hex(16), {"session_key": self.session_key}))
                     self.close()
@@ -124,11 +117,8 @@ class PiTaskClient:
         self.socket.send(_frame("reply", frame["id"], {"result": result} if not error else {"error": error}))
 
     def run(self, prompt: str, progress_cb: Any = None) -> dict[str, Any]:
-        prof = config.profile("agent")
-        selected_model = prof["sub_agent_model"] if self.model_role == "sub" else prof["main_agent_model"]
-        selected_model = selected_model or prof["main_agent_model"] or prof["sub_agent_model"]
-        current_fp = hashlib.sha256(json.dumps([config.provider_base_url(prof["base_url"]), selected_model, prof["api_key"]], separators=(",", ":")).encode()).hexdigest()
-        if current_fp != self.fingerprint:
+        target = model_settings.resolve(self.model_role, pi=True)
+        if target.fingerprint != self.fingerprint:
             self.close()
             raise BusinessError(409, "Pi Agent 配置在准备任务期间发生变化，请重新启动任务")
         self.progress_cb = progress_cb
@@ -138,7 +128,7 @@ class PiTaskClient:
         payload = {"session_key": self.session_key, "fingerprint": self.fingerprint,
                    "prompt": prompt + "\n\n" + __import__("app.llm.agent", fromlist=["EVIDENCE_GUIDE"]).EVIDENCE_GUIDE,
                    "system_prompt": system, "model": self.model_config,
-                   "thinking_level": config.agent_reasoning_effort(), "schema": self.schema,
+                   "thinking_level": target.reasoning_effort, "schema": self.schema,
                    "schema_name": self.schema_name, "tools": tools, "max_turns": self.max_turns}
         request_id = secrets.token_hex(16)
         waiter: queue.Queue = queue.Queue(maxsize=1)
@@ -209,7 +199,7 @@ class PiTaskClient:
                 if self.calls > self.max_turns:
                     self._send_reply(frame, error="Pi Agent 超过本轮推理上限")
                     return
-            with usage_context(stage="cache_warm" if warm else self.stage, job_id=ctx.job_id if ctx else ""):
+            with usage_context(stage="cache_warm" if warm else self.stage, job_id=ctx.job_id if ctx else "", connection=self.connection):
                 attempt_token = job_repo.current_attempt.set(self.job_attempt)
                 try:
                     body = p.get("body") or {}

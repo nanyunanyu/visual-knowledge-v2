@@ -7,34 +7,31 @@ import re
 from typing import Any
 from uuid import uuid4
 
+
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
-from .. import config, constants, jobs, prompts
+from .. import config, constants, jobs, model_settings, prompts
 from ..collection import runner
 from ..db import advisory_lock, db_session, utcnow
 from ..db.models import AssetAnnotation, DiscoveryCandidate, DiscoveryJob, Site, SiteAlias
 from ..errors import BusinessError
 from ..llm import client as llm_client
 from ..sites import service as site_service, url_utils
+from ..usage import usage_context
 
 EMPTY_ROUNDS_TO_STOP = 3
 
 
-def _agent_conn() -> tuple[str, str, str]:
-    prof = config.profile("agent")
-    if not prof["api_key"] or not prof["main_agent_model"]:
-        raise BusinessError(503, "请先配置主 Agent 模型")
-    return config.provider_base_url(prof["base_url"]), prof["api_key"], prof["main_agent_model"]
-
-
-def _conn_digest(conn: tuple[str, str, str]) -> str:
-    return hashlib.sha256(json.dumps((*conn, config.agent_reasoning_effort())).encode()).hexdigest()
+def _conn_digest(target: model_settings.ResolvedModel) -> str:
+    conn = target.require_connection("main")
+    fields = (conn.base_url, conn.api_key, target.upstream_id, target.reasoning_effort)
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
 def discovery_config() -> dict[str, Any]:
     try:
-        verified = config.get_setting("discovery.search_verified") == _conn_digest(_agent_conn())
+        verified = config.get_setting("discovery.search_verified") == _conn_digest(model_settings.resolve("main"))
     except BusinessError:
         verified = False
     return {
@@ -44,20 +41,23 @@ def discovery_config() -> dict[str, Any]:
     }
 
 
-def web_search(prompt: str) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    base, key, model = _agent_conn()
-    effort = config.agent_reasoning_effort()
+def web_search(
+    prompt: str, *, target: model_settings.ResolvedModel | None = None,
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    target = target or model_settings.resolve("main")
+    conn = target.require_connection("main")
     body = {
-        "model": model,
+        "model": target.upstream_id,
         "input": prompt,
         "tools": [{"type": "web_search"}],
         "tool_choice": "required",
         "max_output_tokens": 8000,
         "include": ["web_search_call.action.sources"],
         "store": False,
-        "reasoning": {"effort": effort},
+        "reasoning": {"effort": target.reasoning_effort},
     }
-    res = llm_client.provider_request(base + "/responses", key, "Agent 网页搜索", body, timeout=120)
+    with usage_context(connection=conn):
+        res = llm_client.provider_request(conn.base_url + "/responses", conn.api_key, "Agent 网页搜索", body, timeout=120)
     output = res.get("output") or []
     sources: dict[str, str] = {}
     texts: list[str] = []
@@ -105,11 +105,11 @@ def web_search(prompt: str) -> tuple[dict[str, str], list[dict[str, Any]]]:
 
 
 def test_search() -> dict[str, Any]:
-    conn = _agent_conn()
-    sources, _ = web_search("用网页搜索查找 NASA 或 Smithsonian 的一个公开教育图像集合，返回出处网址。")
+    target = model_settings.resolve("main")
+    sources, _ = web_search("用网页搜索查找 NASA 或 Smithsonian 的一个公开教育图像集合，返回出处网址。", target=target)
     if not sources:
         raise BusinessError(502, "网页搜索未返回可用出处")
-    config.set_setting("discovery.search_verified", _conn_digest(conn))
+    config.set_setting("discovery.search_verified", _conn_digest(target))
     return {"ok": True, "sources": len(sources), "search_verified": True}
 
 

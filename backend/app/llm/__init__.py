@@ -11,13 +11,12 @@ from .agent import (
 from .client import (
     connection_dropped,
     is_transient_error,
-    list_models,
     normalized_usage,
+    provider_catalog,
     provider_request,
     reset_endpoint_cache,
     response_answer,
     responses_request_with_fallback,
-    test_model_config,
 )
 
 __all__ = [
@@ -27,14 +26,13 @@ __all__ = [
     "SITE_MANIFEST_SCHEMA",
     "connection_dropped",
     "is_transient_error",
-    "list_models",
     "normalized_usage",
     "object_schema",
+    "provider_catalog",
     "provider_request",
     "reset_endpoint_cache",
     "response_answer",
     "responses_request_with_fallback",
     "run_agent_tool_loop",
     "run_structured_prompt",
-    "test_model_config",
 ]

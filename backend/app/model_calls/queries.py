@@ -11,7 +11,8 @@ from ..db.models import ModelCallLog as Call, Site
 from ..errors import BusinessError
 
 SUMMARY_FIELDS = (
-    "id", "logical_call_id", "attempt_no", "parent_call_id", "provider", "model", "endpoint", "action", "stage",
+    "id", "logical_call_id", "attempt_no", "parent_call_id", "provider", "provider_connection_id",
+    "provider_connection_name", "model", "endpoint", "action", "stage",
     "site_id", "asset_id", "job_id", "status", "started_at", "finished_at", "duration_ms", "http_status",
     "input_tokens", "cache_read_tokens", "output_tokens", "usage_known", "cost", "currency",
 )
@@ -35,6 +36,7 @@ def _summary():
 
 
 def list_calls(*, start: datetime | None = None, end: datetime | None = None, provider: str = "", model: str = "",
+               provider_connection_id: str = "",
                stage: str = "", status: str = "", site_id: str = "", q: str = "", limit: int = 20, offset: int = 0,
                order: str = "desc") -> dict[str, Any]:
     if start and end and start >= end:
@@ -44,7 +46,8 @@ def list_calls(*, start: datetime | None = None, end: datetime | None = None, pr
         predicates.append(Call.started_at >= start)
     if end:
         predicates.append(Call.started_at < end)
-    for name, value in (("provider", provider), ("model", model), ("stage", stage), ("status", status), ("site_id", site_id)):
+    for name, value in (("provider", provider), ("provider_connection_id", provider_connection_id),
+                        ("model", model), ("stage", stage), ("status", status), ("site_id", site_id)):
         if value:
             predicates.append(getattr(Call, name) == value)
     if q.strip():
@@ -76,5 +79,15 @@ def filter_options() -> dict[str, Any]:
         for field in ("provider", "model", "stage"):
             column = getattr(Call, field)
             result[field + "s"] = list(db.scalars(select(column).distinct().where(column != "").order_by(column)).all())
+        latest_connections = db.execute(
+            select(Call.provider_connection_id, Call.provider_connection_name)
+            .where(Call.provider_connection_id.is_not(None))
+            .distinct(Call.provider_connection_id)
+            .order_by(Call.provider_connection_id, Call.started_at.desc(), Call.id.desc())
+        )
+        result["connections"] = sorted(
+            ({"id": cid, "name": name or cid} for cid, name in latest_connections),
+            key=lambda item: (item["name"].casefold(), item["id"]),
+        )
         result["sites"] = [{"id": row[0], "name": row[1] or row[0]} for row in db.execute(select(Call.site_id, Site.name).outerjoin(Site, Site.id == Call.site_id).where(Call.site_id != "").distinct().order_by(Site.name, Call.site_id))]
         return result

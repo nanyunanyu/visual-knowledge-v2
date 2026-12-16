@@ -10,6 +10,14 @@ import { unsafe } from "@earendil-works/pi-schema";
 
 export const MAX_AGE_MS = 30 * 60 * 1000;
 export const MAX_IDLE = 8;
+
+export function contextBudget(window: number) {
+  const maxTokens = Math.max(1, Math.min(16000, Math.floor(window / 4)));
+  const reserveTokens = Math.max(maxTokens, Math.min(16384, Math.floor(window / 3)));
+  const keepRecentTokens = Math.max(1, Math.min(20000, Math.floor((window - reserveTokens) / 2)));
+  return { maxTokens, reserveTokens, keepRecentTokens };
+}
+
 interface Entry { session: AgentSession; owner: Peer; born: number; used: number; busy: boolean; fingerprint: string }
 export class SessionPool {
   private entries = new Map<string, Entry>();
@@ -23,6 +31,9 @@ export class SessionPool {
     if (entry?.busy) throw new Error("session busy");
     if (entry && entry.fingerprint !== p.fingerprint) { this.drop(p.session_key); entry = undefined; }
     if (!entry) {
+      const contextWindow = p.model.context_window;
+      if (!Number.isSafeInteger(contextWindow) || contextWindow < 2) throw new Error("invalid context window");
+      const { maxTokens, reserveTokens, keepRecentTokens } = contextBudget(contextWindow);
       const modelRuntime = await ModelRuntime.create({
         credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
         modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
@@ -31,7 +42,7 @@ export class SessionPool {
         api: "openai-responses", apiKey: "python-managed", baseUrl: "http://python-transport.invalid/v1",
         streamSimple: createProvider(peer, p.session_key, p.schema, p.schema_name, p.thinking_level),
         models: [{ id: p.model.id, name: p.model.id, reasoning: true, input: ["text"],
-          contextWindow: p.model.context_window, maxTokens: 16000,
+          contextWindow, maxTokens,
           cost: p.model.cost, promptCache: p.model.prompt_cache }],
       });
       const customTools: ToolDefinition[] = p.tools.map((t: any) => ({
@@ -53,7 +64,7 @@ export class SessionPool {
         noTools: "builtin", tools: customTools.map(t => t.name), customTools,
         resourceLoader: memoryResources(p.system_prompt), sessionManager: SessionManager.inMemory(),
         settingsManager: SettingsManager.inMemory({ cacheWarming: p.model.prompt_cache ? "idle" : "off",
-          compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+          compaction: { enabled: true, reserveTokens, keepRecentTokens },
           retry: { enabled: false, provider: { maxRetries: 0 } } }),
       });
       entry = { session, owner: peer, born: this.now(), used: this.now(), busy: false, fingerprint: p.fingerprint };

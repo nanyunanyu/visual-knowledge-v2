@@ -47,7 +47,7 @@ watch(() => props.section, (section) => {
 </script>
 
 <template>
-  <div class="mx-auto grid w-full max-w-[84rem] items-start gap-5 xl:grid-cols-[11.5rem_minmax(0,1fr)] xl:gap-8">
+  <div class="mx-auto grid w-full max-w-[84rem] items-start gap-5 xl:ml-0 xl:grid-cols-[11.5rem_minmax(0,1fr)] xl:gap-8">
     <nav aria-label="系统设置分类" class="hidden space-y-5 rounded-xl border border-slate-200 bg-white p-3 xl:sticky xl:top-22 xl:block dark:border-slate-800 dark:bg-slate-900">
       <div v-for="group in settingsGroups" :key="group.label">
         <p class="px-2.5 pb-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">{{ group.label }}</p>

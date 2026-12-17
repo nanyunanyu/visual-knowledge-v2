@@ -10,6 +10,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     LargeBinary,
@@ -460,7 +461,7 @@ class DiscoveryCandidate(Base):
     site_id: Mapped[str | None] = mapped_column(Text, ForeignKey("sites.id", ondelete="SET NULL"), nullable=True)
     state: Mapped[str] = mapped_column(Text, default="pending", nullable=False)
     detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    ordinal: Mapped[int] = mapped_column(BigInteger, autoincrement=True, nullable=False)
+    ordinal: Mapped[int] = mapped_column(BigInteger, Identity(), nullable=False)
 
 
 class SourceImport(Base):

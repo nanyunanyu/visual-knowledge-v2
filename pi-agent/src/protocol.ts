@@ -32,11 +32,11 @@ export class Peer {
     if (f.payload.error) p.reject(new Error(String(f.payload.error)));
     else p.resolve(f.payload.result);
   }
-  request(type: string, payload: Record<string, any>, signal?: AbortSignal): Promise<any> {
+  request(type: string, payload: Record<string, any>, signal?: AbortSignal, timeoutMs = 190_000): Promise<any> {
     if (signal?.aborted) return Promise.reject(new Error("aborted"));
     const id = randomUUID();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => finish(new Error("request timeout")), 190_000);
+      const timer = setTimeout(() => finish(new Error("request timeout")), timeoutMs);
       const abort = () => finish(new Error("aborted"));
       const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
       const finish = (e: Error) => { this.pending.delete(id); cleanup(); reject(e); };

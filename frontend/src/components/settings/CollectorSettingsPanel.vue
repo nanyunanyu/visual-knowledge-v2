@@ -19,6 +19,7 @@ const verificationFields = [
 ] as const;
 
 const budgetFields = [
+  { key: "prepare_model_timeout_seconds", label: "模型单次请求超时（秒）", min: 30, max: 600 },
   { key: "prepare_probe_limit", label: "探测总次数", min: 4, max: 120 },
   { key: "prepare_mapping_probe_limit", label: "盘点探测上限", min: 2, max: 80 },
   { key: "prepare_author_probe_limit", label: "编写探测上限", min: 2, max: 60 },

@@ -3,10 +3,11 @@ import {
   type AssistantMessage, type Model, type Api, type TranscriptContext, type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import type { Peer } from "./protocol.js";
+import { compactMappingProbes } from "./probe-context.js";
 
 // Only this adapter knows the Python Responses-compatible transport. Pi owns the
 // transcript, tool loop and warming. Python owns credentials, endpoint fallback and billing.
-export function createProvider(peer: Peer, sessionKey: string, schema: Record<string, any>, schemaName: string, thinkingLevel = "high") {
+export function createProvider(peer: Peer, sessionKey: string, schema: Record<string, any>, schemaName: string, thinkingLevel = "high", modelTimeoutMs?: number) {
   const nativeOutputs = new Map<string, any[]>();
   const streamSimple = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => {
     const stream = createAssistantMessageEventStream();
@@ -38,6 +39,7 @@ export function createProvider(peer: Peer, sessionKey: string, schema: Record<st
             }
           }
         }
+        if (schemaName === "site_manifest") compactMappingProbes(input, model.contextWindow);
         const body = {
           model: model.id, input,
           tools: isCompaction ? [] : tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters, strict: false })),
@@ -45,7 +47,7 @@ export function createProvider(peer: Peer, sessionKey: string, schema: Record<st
           reasoning: { effort: thinkingLevel },
           ...(isCompaction ? {} : { text: { format: { type: "json_schema", name: schemaName, strict: true, schema } } }),
         };
-        const result = await peer.request("model", { session_key: sessionKey, warm, body }, options?.signal);
+        const result = await peer.request("model", { session_key: sessionKey, warm, body }, options?.signal, modelTimeoutMs);
         const output = result.output ?? [];
         message.responseId = result.id || crypto.randomUUID();
         // Preserve provider-native reasoning and signatures verbatim when replaying.

@@ -40,7 +40,7 @@ export class SessionPool {
       });
       modelRuntime.registerProvider("workbench", {
         api: "openai-responses", apiKey: "python-managed", baseUrl: "http://python-transport.invalid/v1",
-        streamSimple: createProvider(peer, p.session_key, p.schema, p.schema_name, p.thinking_level),
+        streamSimple: createProvider(peer, p.session_key, p.schema, p.schema_name, p.thinking_level, p.model_rpc_timeout_ms),
         models: [{ id: p.model.id, name: p.model.id, reasoning: true, input: ["text"],
           contextWindow, maxTokens,
           cost: p.model.cost, promptCache: p.model.prompt_cache }],
@@ -101,7 +101,7 @@ export class SessionPool {
   invalidate(peer: Peer, key: string) { const e = this.entries.get(key); if (e?.owner === peer) this.drop(key); }
   sweep() {
     const idle = [...this.entries].filter(([, e]) => !e.busy).sort((a, b) => a[1].used - b[1].used);
-    for (const [key, e] of this.entries) if (this.now() - e.born >= MAX_AGE_MS) this.drop(key);
+    for (const [key, e] of idle) if (this.now() - e.born >= MAX_AGE_MS) this.drop(key);
     const remaining = idle.filter(([key]) => this.entries.has(key));
     for (const [key] of remaining.slice(0, Math.max(0, remaining.length - MAX_IDLE))) this.drop(key);
   }

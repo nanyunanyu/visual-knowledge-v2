@@ -27,6 +27,7 @@ _ENDPOINT_PREFERENCE: dict[tuple[str, str, bytes], Protocol] = {}
 _ENDPOINT_PREFERENCE_LOCK = threading.Lock()
 _RETRY_DELAYS = (2, 5)
 
+
 _UNSUPPORTED_RESPONSES_RE = re.compile(
     r"(?:not\s+implemented|unimplemented|does\s+not\s+support\s+responses|unsupported\s+endpoint|unknown\s+endpoint|invalid\s+url|no\s+route|messages\s+is\s+required)",
     re.I,
@@ -566,6 +567,10 @@ def _call_chat_completions_with_fallback(
     raise BusinessError(502, f"{action}失败：Chat Completions 参数兼容重试失败")
 
 
+def retry_window_seconds(attempt_timeout: float) -> float:
+    return attempt_timeout * (1 + len(_RETRY_DELAYS)) + sum(_RETRY_DELAYS)
+
+
 @model_call_chain()
 def responses_request_with_fallback(
     base: str,
@@ -574,6 +579,7 @@ def responses_request_with_fallback(
     body: dict[str, Any],
     *,
     timeout: float = 120,
+    attempt_timeout: float | None = None,
     on_protocol: Callable[[Protocol], None] | None = None,
     retry_disconnect: bool = False,
     on_retry: Callable[[int], None] | None = None,
@@ -597,7 +603,8 @@ def responses_request_with_fallback(
             if remaining <= 0:
                 raise ProviderTransportError(action, "连接模型服务超时")
             try:
-                return provider_request(url, api_key, action, request_body, timeout=remaining, **options)
+                request_timeout = min(remaining, attempt_timeout) if attempt_timeout is not None else remaining
+                return provider_request(url, api_key, action, request_body, timeout=request_timeout, **options)
             except ProviderTransportError as exc:
                 if not exc.retryable or retries >= len(_RETRY_DELAYS):
                     raise

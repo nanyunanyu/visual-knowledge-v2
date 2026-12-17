@@ -317,6 +317,7 @@ class AuditSettingsInput(BaseModel):
 
 PREPARATION_LIMITS = {
     "prepare_timeout_minutes": (20, 90),
+    "prepare_model_timeout_seconds": (300, 600),
     "prepare_probe_limit": (48, 120),
     "prepare_mapping_probe_limit": (32, 80),
     "prepare_author_probe_limit": (24, 60),
@@ -337,6 +338,7 @@ class CollectorSettingsInput(BaseModel):
     custom_short_edge: int = Field(default=720, ge=1, le=constants.MAX_RESOLUTION_EDGE)
     max_pages_per_run: int = Field(default=120, ge=5, le=2000)
     prepare_timeout_minutes: int = Field(default=20, ge=2, le=90)
+    prepare_model_timeout_seconds: int = Field(default=300, ge=30, le=600)
     prepare_probe_limit: int = Field(default=48, ge=4, le=120)
     prepare_mapping_probe_limit: int = Field(default=32, ge=2, le=80)
     prepare_author_probe_limit: int = Field(default=24, ge=2, le=60)

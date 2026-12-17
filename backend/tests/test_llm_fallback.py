@@ -278,16 +278,30 @@ def test_pi_responses_stream_preserves_non_streaming_fallback(isolated_env, monk
 
 @pytest.mark.parametrize("outcome,calls_expected", [
     ("recovers", 2), ("recovers_on_last", 3), ("drops_always", 3),
+    ("recovers_after_full_timeout", 2),
     ("drops_after_headers", 3), ("times_out", 3), ("too_little_time", 1),
 ])
 def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, outcome, calls_expected):
     delays = []
-    monkeypatch.setattr(llm_client.time, "sleep", delays.append)
+    elapsed = 0
+    def wait(seconds):
+        nonlocal elapsed
+        delays.append(seconds)
+        elapsed += seconds
+
+    if outcome == "recovers_after_full_timeout":
+        monkeypatch.setattr(llm_client, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=wait))
+    else:
+        monkeypatch.setattr(llm_client.time, "sleep", delays.append)
     requests = []
     recovers = outcome.startswith("recovers")
 
     class DroppedResponse(_FakeHTTPResponse):
         def read(self):
+            nonlocal elapsed
+            if outcome == "recovers_after_full_timeout":
+                elapsed += requests[-1][1]
+                raise TimeoutError()
             raise ssl.SSLEOFError("body interrupted")
 
     def open_url(req, timeout):
@@ -295,7 +309,7 @@ def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, ou
         requests.append((req.full_url, timeout))
         if outcome == "times_out":
             raise TimeoutError()
-        if outcome == "drops_after_headers":
+        if outcome == "drops_after_headers" or (outcome == "recovers_after_full_timeout" and len(requests) == 1):
             return DroppedResponse(b"")
         if not recovers or len(requests) < calls_expected:
             raise URLError(ssl.SSLEOFError("TLS disconnected"))
@@ -314,9 +328,11 @@ def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, ou
     session.stage, session.session_key, session.schema_name, session.schema = "authoring", "test:authoring", "try", {}
     session.include_test_script, session.max_turns = False, 1
     session.preparation_ctx, session.job_attempt = None, None
-    if outcome == "too_little_time":
+    if outcome in ("too_little_time", "recovers_after_full_timeout"):
+        budget = 1.1 if outcome == "too_little_time" else 400.1
         session.preparation_ctx = SimpleNamespace(
-            phase="authoring", job_id="", remaining=lambda **kwargs: 1.1,
+            phase="authoring", job_id="", options={"prepare_model_timeout_seconds": 300},
+            remaining=lambda **kwargs: budget - elapsed, counts={}, persist=lambda: None,
             check=lambda **kwargs: None, consume=lambda *args, **kwargs: None,
         )
     session.toolbox = SimpleNamespace(definitions=lambda **kwargs: [], _emit=lambda *args: None)
@@ -328,6 +344,8 @@ def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, ou
     session._send_reply = lambda frame, **reply: model_replies.append(reply)
 
     def send_run(raw):
+        if outcome == "recovers_after_full_timeout":
+            assert json.loads(raw)["payload"]["model_rpc_timeout_ms"] > 907_000
         request_id = json.loads(raw)["id"]
         session._serve_model({"id": "pi-model", "payload": {"body": {"model": session.model, "input": "hello"}}})
         session.replies[request_id].put(
@@ -344,6 +362,9 @@ def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, ou
             session.run("hello")
     assert delays == [2, 5][:calls_expected - 1]
     assert len(requests) == calls_expected
+    if outcome == "recovers_after_full_timeout":
+        assert [timeout for _, timeout in requests] == pytest.approx([300, 98])
+        assert session.preparation_ctx.counts["retries"] == 1
     assert {url for url, _ in requests} == {"https://relay.example/v1/responses"}
     assert all(later[1] < earlier[1] for earlier, later in zip(requests, requests[1:]))
     assert session.calls == 1
@@ -356,7 +377,7 @@ def test_pi_transport_retry_is_bounded_and_audited(isolated_env, monkeypatch, ou
         "succeeded" if recovers else "failed",
     ]
     assert [row.status for row in usage_rows] == [row.status for row in rows]
-    assert rows[0].http_status == (200 if outcome == "drops_after_headers" else None)
+    assert rows[0].http_status == (200 if outcome in ("drops_after_headers", "recovers_after_full_timeout") else None)
 
 
 def test_http_error_body_is_saved_and_lease_loss_is_recorded_before_no_request(

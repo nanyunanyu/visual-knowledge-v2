@@ -133,6 +133,11 @@ class PiTaskClient:
                    "system_prompt": system, "model": self.model_config,
                    "thinking_level": target.reasoning_effort, "schema": self.schema,
                    "schema_name": self.schema_name, "tools": tools, "max_turns": self.max_turns}
+        # Pi waits for one RPC spanning all HTTP attempts, including backoff and logging.
+        if self.preparation_ctx:
+            attempt = self.preparation_ctx.options["prepare_model_timeout_seconds"]
+            window = llm_client.retry_window_seconds(attempt)
+            payload["model_rpc_timeout_ms"] = int((window + 15) * 1000)
         request_id = secrets.token_hex(16)
         waiter: queue.Queue = queue.Queue(maxsize=1)
         with self.condition:
@@ -210,7 +215,12 @@ class PiTaskClient:
                 attempt_token = job_repo.current_attempt.set(self.job_attempt)
                 try:
                     body = p.get("body") or {}
-                    timeout = min(180, ctx.remaining(preparing=ctx.phase != "repair") - 0.1) if ctx else 180
+                    attempt_timeout = ctx.options["prepare_model_timeout_seconds"] if ctx else 180
+                    timeout = attempt_timeout
+                    if ctx:
+                        if not warm:
+                            timeout = llm_client.retry_window_seconds(attempt_timeout)
+                        timeout = min(timeout, ctx.remaining(preparing=ctx.phase != "repair") - 0.1)
                     if timeout <= 0:
                         raise BusinessError(408, "准备任务已达到时间预算，已保留证据、候选和报告")
                     def on_retry(number):
@@ -220,7 +230,8 @@ class PiTaskClient:
                             ctx.persist()
                         self.toolbox._emit(f"模型传输中断，正在重试 {number}/2", "retry")
                     result = llm_client.responses_request_with_fallback(
-                        self.base, self.api_key, action, body, timeout=timeout, retry_disconnect=not warm,
+                        self.base, self.api_key, action, body, timeout=timeout, attempt_timeout=attempt_timeout,
+                        retry_disconnect=not warm,
                         stream_responses=not warm, on_retry=on_retry,
                     )
                 finally: job_repo.current_attempt.reset(attempt_token)

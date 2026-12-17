@@ -9,6 +9,7 @@ export interface CollectorSettings {
   custom_long_edge: number;
   custom_short_edge: number;
   prepare_timeout_minutes: number;
+  prepare_model_timeout_seconds: number;
   prepare_max_repairs: number;
   verify_scope_target: number;
   verify_scope_limit: number;

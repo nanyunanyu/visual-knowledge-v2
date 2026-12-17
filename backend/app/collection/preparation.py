@@ -17,7 +17,7 @@ from sqlalchemy import select
 from .. import config, jobs
 from ..db import db_session, utcnow
 from ..db.models import PreparationReport, Site, SiteAdapter
-from ..errors import BusinessError, PreparationIncomplete
+from ..errors import BusinessError, PreparationIncomplete, SiteAccessBlocked
 
 POLICY_VERSION = 3
 _current: ContextVar[Preparation | None] = ContextVar("preparation", default=None)
@@ -382,6 +382,8 @@ def prepared(fn):
                 ctx.status, ctx.reason = "cancelled", "任务已取消，候选与探测证据已保留"
             elif isinstance(exc, jobs.LeaseLost):
                 ctx.status, ctx.reason = "interrupted", "任务租约已失效，禁止激活"
+            elif isinstance(exc, SiteAccessBlocked):
+                ctx.status = "blocked"
             elif ctx.status != "blocked":
                 ctx.status = (
                     "timeout" if getattr(exc, "status_code", 0) == 408 else "failed"

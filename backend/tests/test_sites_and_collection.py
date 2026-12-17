@@ -116,6 +116,7 @@ def test_probe_limit_is_a_preparation_failure_not_an_access_block(isolated_env, 
 @pytest.mark.parametrize("action,status,final_path,blocked", [
     ("map", 200, "/login", True),
     ("map", 403, "/", True),
+    ("author", 403, "/", True),
     ("author", 401, "/", True),
     ("map", 400, "/", False),
     ("map", 200, "/", False),
@@ -129,7 +130,10 @@ def test_manual_mapping_requires_access_evidence(isolated_env, monkeypatch, acti
 
     def manual(*args, **kwargs):
         receipt = preparation.current().receipts[0]
-        return {"status": "manual", "notes": "需要登录", "evidence_ids": [receipt["id"]]}
+        return {
+            "status": "manual", "notes": "需要登录", "evidence_ids": [receipt["id"]],
+            "scopes": [{"entry_url": base + "/", "evidence_ids": [receipt["id"]]}],
+        }
 
     monkeypatch.setattr(mapper.llm_agent, "run_agent_tool_loop", manual)
     client = TestClient(app)
@@ -139,6 +143,11 @@ def test_manual_mapping_requires_access_evidence(isolated_env, monkeypatch, acti
     detail = client.get(path).json()
     assert bool(detail["access_block_reason"]) == blocked
     assert (detail["collection_status"] == "blocked") == blocked
+    if blocked:
+        with db_session() as db:
+            report = db.query(PreparationReport).filter_by(job_id=job_id).one()
+            assert report.status == "blocked"
+            assert "需要登录" in report.data["stop_reason"]
     if action == "author":
         assert jobs.get(job_id)["error_code"] == 409
     if not blocked:

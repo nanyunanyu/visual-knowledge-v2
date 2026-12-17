@@ -5,7 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import migrate_v1, sync_collectors
+from . import migrate_v1, rebatch_images, sync_collectors
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,6 +24,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("sync-collectors", help="Sync collectors/ directory scripts into PostgreSQL")
     s.add_argument("--dir", type=Path, default=None)
 
+    sub.add_parser("rebatch-images", help="Store existing asset images in numbered 3,000-image batches")
+
     args = parser.parse_args(argv)
     if args.command == "migrate-v1":
         res = migrate_v1.migrate_v1(
@@ -35,8 +37,10 @@ def main(argv: list[str] | None = None) -> int:
             verify_images=args.verify_images,
             dry_run=args.dry_run,
         )
-    else:
+    elif args.command == "sync-collectors":
         res = sync_collectors.sync_collectors(args.dir)
+    else:
+        res = rebatch_images.rebatch_images()
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 

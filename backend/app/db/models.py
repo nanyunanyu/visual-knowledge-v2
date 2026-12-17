@@ -210,6 +210,7 @@ class Asset(Base):
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     storage_backend: Mapped[str] = mapped_column(Text, default="local", nullable=False)
     storage_key: Mapped[str] = mapped_column(Text, nullable=False)
+    image_position: Mapped[int | None] = mapped_column(BigInteger, unique=True, nullable=True)
     original_filename: Mapped[str] = mapped_column(Text, nullable=False)
     mime_type: Mapped[str] = mapped_column(Text, default="image/jpeg", nullable=False)
     sha256: Mapped[str] = mapped_column(Text, default="", nullable=False)

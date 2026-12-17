@@ -39,6 +39,7 @@ from ..db.models import (
 )
 from ..sites import url_utils
 from ..storage import get_storage
+from ..storage.asset_images import next_image_position, write_asset_image
 
 
 def _parse_dt(value: Any, *, default_now: bool = False) -> datetime | None:
@@ -439,7 +440,10 @@ def migrate_v1(
         if v1_images_dir is not None and (verify_images or image_mode in {"copy", "hardlink"}):
             v1_files_map = {entry.name for entry in os.scandir(v1_images_dir) if entry.is_file()}
 
-        for r in v1["records"]:
+        first_position = next_image_position(db)
+        migration_time = utcnow()
+        records = sorted(v1["records"], key=lambda row: (_parse_dt(row.get("created_at")) or migration_time, row["id"]))
+        for position, r in enumerate(records, first_position):
             rid = r["id"]
             prov = prov_by_rec.get(rid) or {}
             rv = rv_by_rec.get(rid)
@@ -457,6 +461,7 @@ def migrate_v1(
             ext = Path(stored_file).suffix.lower()
             mime = "image/png" if ext == ".png" else "image/jpeg"
             storage_key = f"legacy/{stored_file}"
+            storage_backend = "local"
 
             if v1_files_map is not None:
                 fname = Path(stored_file).name
@@ -470,15 +475,17 @@ def migrate_v1(
                         pixel_sha = chk.pixel_sha256
                         width = chk.width
                         height = chk.height
-                        storage_key = storage.put_bytes(sha256, ext.lstrip(".") or "jpg", blob)
+                        storage_key = write_asset_image(storage, position, mime, blob)
+                        storage_backend = storage.backend_name
                 elif verify_images:
                     missing_images += 1
 
             db.add(
                 Asset(
                     id=rid,
-                    storage_backend=storage.backend_name if (image_mode != "in-place" and not dry_run) else "local",
+                    storage_backend=storage_backend,
                     storage_key=storage_key,
+                    image_position=position,
                     original_filename=r["file"],
                     mime_type=mime,
                     sha256=sha256,

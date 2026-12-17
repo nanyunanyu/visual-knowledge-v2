@@ -9,10 +9,12 @@ from PIL import Image
 
 from app.assets.quality import inspect_image
 from app.collection.ingest import ingest_item_bytes
+from app.commands.rebatch_images import rebatch_images
 from app.db import db_session
 from app.db.models import Asset, AssetHash, CollectionRun, Site, SiteScope
 from app.sites.service import SiteCreateInput, create_site
 from app.storage.local import LocalBucketStorage, bucket_key
+from app.storage.asset_images import next_image_position
 from tests.conftest import make_textured_png
 
 
@@ -120,8 +122,34 @@ def test_dual_hash_deduplication_catches_reencoded_image(isolated_env: Path):
     with db_session() as db:
         assert db.query(Asset).count() == 1
         assert db.query(AssetHash).count() == 1
+        asset = db.get(Asset, asset_id_1)
+        assert asset.image_position == 1
+        assert asset.storage_key == "batch_1/00000001.png"
+        assert LocalBucketStorage().read_bytes(asset.storage_key) == blob_fast
         s = db.get(Site, site_id)
         assert s is not None and s.ingested_count == 1 and s.deduped_count == 2
+
+
+def test_rebatch_images_crosses_boundary_and_is_safe_to_repeat(isolated_env: Path):
+    storage = LocalBucketStorage()
+    storage.write_bytes("legacy/first.png", b"first")
+    bucket = storage.put_bytes("cd" * 32, "jpg", b"second")
+    with db_session() as db:
+        db.add_all([
+            Asset(id="first", original_filename="first.png", storage_key="legacy/first.png",
+                  mime_type="image/png", image_position=3000),
+            Asset(id="second", original_filename="second.jpg", storage_key=bucket,
+                  image_position=3001),
+        ])
+
+    assert rebatch_images() == {"migrated": 2}
+    assert rebatch_images() == {"migrated": 0}
+    with db_session() as db:
+        assert db.get(Asset, "first").storage_key == "batch_1/00003000.png"
+        assert db.get(Asset, "second").storage_key == "batch_2/00003001.jpg"
+        assert next_image_position(db) == 3002
+    assert storage.read_bytes("batch_1/00003000.png") == storage.read_bytes("legacy/first.png")
+    assert storage.read_bytes("batch_2/00003001.jpg") == storage.read_bytes(bucket)
 
 
 def test_quality_gate_low_res_and_corrupt():

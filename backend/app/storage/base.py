@@ -10,6 +10,9 @@ class BlobStorage(Protocol):
     def put_bytes(self, sha256: str, ext: str, data: bytes) -> str:
         """Persist bytes idempotently and return storage_key."""
 
+    def write_bytes(self, storage_key: str, data: bytes) -> None:
+        """Publish bytes at an assigned key, replacing any previous copy."""
+
     def read_bytes(self, storage_key: str) -> bytes:
         """Load image bytes for the given storage_key."""
 

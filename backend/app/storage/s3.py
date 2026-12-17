@@ -47,10 +47,13 @@ class S3BlobStorage:
 
     def put_bytes(self, sha256: str, ext: str, data: bytes) -> str:
         key = bucket_key(sha256, ext)
-        obj_key = self._object_key(key)
-        content_type = {"png": "image/png", "svg": "application/octet-stream"}.get(ext.lower().lstrip("."), "image/jpeg")
-        self.client.put_object(Bucket=self.bucket, Key=obj_key, Body=data, ContentType=content_type)
+        self.write_bytes(key, data)
         return key
+
+    def write_bytes(self, storage_key: str, data: bytes) -> None:
+        ext = storage_key.rsplit(".", 1)[-1]
+        content_type = {"png": "image/png", "svg": "application/octet-stream"}.get(ext, "image/jpeg")
+        self.client.put_object(Bucket=self.bucket, Key=self._object_key(storage_key), Body=data, ContentType=content_type)
 
     def read_bytes(self, storage_key: str) -> bytes:
         resp = self.client.get_object(Bucket=self.bucket, Key=self._object_key(storage_key))

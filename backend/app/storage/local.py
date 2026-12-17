@@ -43,34 +43,36 @@ class LocalBucketStorage:
 
     def put_bytes(self, sha256: str, ext: str, data: bytes) -> str:
         key = bucket_key(sha256, ext)
-        target = self.resolve_path(key)
-        if target.is_file():
-            return key
+        self._write_bytes(self.resolve_path(key), data, replace=False)
+        return key
+
+    def write_bytes(self, storage_key: str, data: bytes) -> None:
+        self._write_bytes(self.resolve_path(storage_key), data, replace=True)
+
+    def _write_bytes(self, target: Path, data: bytes, *, replace: bool) -> None:
+        if not replace and target.is_file():
+            return
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".blob-")
         tmp_path = Path(tmp_name)
-        published = False
-        linked = False
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if replace:
+                os.replace(tmp_path, target)
+                return
             try:
                 os.link(tmp_path, target)
-                linked = True
+            except FileExistsError:
+                return
             except OSError as exc:
-                if exc.errno == errno.EEXIST:
-                    published = True
-                    return key
                 if exc.errno not in _LINK_UNSUPPORTED:
                     raise
                 os.replace(tmp_path, target)
-            published = True
-            return key
         finally:
-            if linked or not published:
-                tmp_path.unlink(missing_ok=True)
+            tmp_path.unlink(missing_ok=True)
 
     def read_bytes(self, storage_key: str) -> bytes:
         path = self.resolve_path(storage_key)

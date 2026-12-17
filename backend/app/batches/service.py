@@ -17,6 +17,7 @@ from ..db import advisory_lock, db_session, utcnow
 from ..db.models import Asset, AssetAnnotation, AssetEvent, AssetHash, DeliveryBatch, Project
 from ..errors import BusinessError
 from ..storage import get_storage
+from ..storage.asset_images import next_image_position, write_asset_image
 
 UNGROUPED_ID = "ungrouped"
 
@@ -209,10 +210,11 @@ async def import_dataset_zip(file) -> dict[str, Any]:
         b = DeliveryBatch(id=bid, project_id=UNGROUPED_ID, name=Path(filename).stem, kind="imported")
         db.add(b)
         db.flush()
-        for row, fname, blob, chk in parsed:
+        first_position = next_image_position(db)
+        for position, (row, fname, blob, chk) in enumerate(parsed, first_position):
             rid = row["id"].strip()
-            ext = "png" if chk.mime_type == "image/png" else "jpg"
-            skey = storage.put_bytes(chk.sha256, ext, blob)
+            mime = chk.mime_type or "image/jpeg"
+            skey = write_asset_image(storage, position, mime, blob)
             dup = db.get(AssetHash, chk.sha256)
             qual = "review" if dup and chk.quality == "pass" else chk.quality
             qnote = "工作区内存在完全相同图片，请确认是否重复" if dup and chk.quality == "pass" else chk.note
@@ -220,8 +222,9 @@ async def import_dataset_zip(file) -> dict[str, Any]:
                 id=rid,
                 storage_backend=storage.backend_name,
                 storage_key=skey,
+                image_position=position,
                 original_filename=fname,
-                mime_type=chk.mime_type or "image/jpeg",
+                mime_type=mime,
                 sha256=chk.sha256,
                 pixel_sha256=chk.pixel_sha256,
                 width=chk.width,

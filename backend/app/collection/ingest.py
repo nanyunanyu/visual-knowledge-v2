@@ -28,6 +28,7 @@ from ..db.models import (
 )
 from ..source_context import normalize_item_context
 from ..storage import get_storage
+from ..storage.asset_images import next_image_position, write_asset_image
 
 
 def _clean_filename(resolved_url: str, mime_type: str, asset_id: str) -> str:
@@ -114,7 +115,6 @@ def ingest_item_bytes(
 ) -> tuple[str, str | None]:
     """Store validated image bytes atomically with file & pixel hash dedup. Returns (outcome, asset_id_or_None)."""
     storage = get_storage()
-    ext = "png" if check.mime_type == "image/png" else "jpg"
     source_url = resolved_url or str(item.get("image_url") or item.get("page_url") or "")
     page_url = str(item.get("page_url") or "")[:2000]
     title = str(item.get("title") or "").strip()[:500]
@@ -137,6 +137,7 @@ def ingest_item_bytes(
                 _mark_seen(db, site_id, seen_keys)
                 return "known", None
 
+        position = next_image_position(db)
         # File SHA-256 or Pixel SHA-256 deduplication
         prior = db.get(AssetHash, check.sha256)
         dedup_outcome = "duplicate"
@@ -167,18 +168,19 @@ def ingest_item_bytes(
 
         asset_id = uuid4().hex
         filename = _clean_filename(source_url, check.mime_type, asset_id)
-        storage_key = storage.put_bytes(check.sha256, ext, blob)
 
         provenance = dict(capture or {})
         if original_svg:
             digest = hashlib.sha256(original_svg).hexdigest()
             provenance.update(original_sha256=digest, original_mime_type="image/svg+xml",
                               original_storage_key=storage.put_bytes(digest, "svg", original_svg))
+        storage_key = write_asset_image(storage, position, check.mime_type, blob)
         asset = Asset(
             capture=provenance,
             id=asset_id,
             storage_backend=storage.backend_name,
             storage_key=storage_key,
+            image_position=position,
             original_filename=filename,
             mime_type=check.mime_type,
             sha256=check.sha256,

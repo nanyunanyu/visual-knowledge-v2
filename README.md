@@ -9,7 +9,7 @@ Production-grade multi-disciplinary visual knowledge collection, verification, A
 - **Database**: PostgreSQL 16 (3-layer domain model: `Site` / `SiteScope` ↔ `CollectionRun` ↔ `DeliveryBatch` / `ImageAsset` / `AssetAnnotation`)
 - **Async Execution**: Redis 7.4 + Celery (4 isolated queues: `collection`, `vision`, `maintenance`, `notifications` + Celery Beat)
 - **Script Isolation**: Dedicated `script-sandbox` container + `egress-proxy` (blocks private/loopback/metadata IPs, allows TCP 80/443 public egress only)
-- **Object Storage**: `BlobStorage` abstraction (`STORAGE_BACKEND=local|s3`) with hash-bucketed local directories (`buckets/{sha256[:2]}/{sha256[2:4]}/{sha256}.{ext}`) and S3/MinIO support
+- **Object Storage**: `BlobStorage` (`STORAGE_BACKEND=local|s3`) stores primary asset images in `batch_1`, `batch_2`, and subsequent directories or S3 prefixes, with up to 3,000 images each.
 
 ## Quick Start (Docker Compose)
 
@@ -37,6 +37,8 @@ Production-grade multi-disciplinary visual knowledge collection, verification, A
 - **Queue Workers**: Scale `worker-collection` and `worker-vision` independently according to site crawling vs. VLM throughput needs.
 
 ## Migrating Data from v1 (`visual-knowledge-collection`)
+
+To place existing assets into the numbered directories after upgrading to `0014_asset_image_batches`, run `docker compose exec api python -m app.commands.cli rebatch-images`. Keep the old image storage accessible while the command runs. Each group of database references is updated after its new files have been written. The command can be run again after an interruption and leaves the source files in place.
 
 Dry-run against a live v1 PostgreSQL instance (or SQLite file via `--from-sqlite`) and verify row counts without committing changes:
 

@@ -179,17 +179,12 @@ _SPECS: tuple[PromptSpec, ...] = (
         key="site_mapping",
         group="agent",
         title="站点结构盘点提示词",
-        description="采集工程师子 Agent 在写脚本前，先探测网站全貌、分页/API/分类结构与预估总图量。",
+        description="抽样识别列表、详情、原图与翻页方式，找到可试跑样本即交给编写阶段。",
         default=(
-            "你是专业图库站点盘点工程师。请使用 `probe_http` 和 `probe_browser` 彻底摸清目标网站的内容结构，但先不要编写完整采集脚本。\n"
-            "必须真实调用探测工具，使用工具返回的 evidence_id 填写 evidence_ids；按实际页面/API 提供各栏目的 structure_key 与 extraction 提取规则。覆盖不足应报告缺项。\n"
-            "你需要确认并输出：\n"
-            "1. 站点真实类型（静态HTML相册 / Next.js/SPA 接口 / MediaWiki或REST API / Sitemap / 需两跳进详情页抓原图）。同时检查每张图片是否有可可靠对应的 figcaption、详情页说明或 API 描述。\n"
-            "2. 站点下的子分类/频道/栏目清单（scopes）：若网站按学科、类别或集合分页组织，必须列出所有有价值的公开子入口，避免后续脚本只采了首页一个栏目。\n"
-            "3. 预估总图片数 `estimated_total`（尽量从页面总数统计、API `total` 字段或分页页数×每页条数估算，未知填 0）。\n"
-            "4. 原图位置规律（如何避开缩略图拿到高清 JPEG/PNG、官方 SVG 或可定位的独立图表）以及涉及的媒体 CDN 域名列表。\n"
-            "5. 在 description_strategy 字段中输出图片说明提取策略：supported、source_kinds、match_rule、two_hop_required 和 notes；说明来源、图片与说明的对应规则、是否需要进入详情页，以及说明不能可靠对应时的降级方式。\n"
-            "6. 若入口存在真实登录墙、验证码或付费门槛，返回 `status='manual'`；若确认全站无可用图片、SVG 或可定位图表，返回 `status='no_images'`。"
+            "使用 probe_http 优先抽查具体有图页面，动态页面才使用 probe_browser。"
+            "同类页面抽查 1～3 个。用 extraction 找到真实图像条目后立即提交 ready，并引用当前 evidence_ids。"
+            "记录网站类型、原图和逐图说明提取策略、媒体域名、分页线索和待核查事项。"
+            "选择可直接试跑的入口，目录留给 discover_scopes，未知总数填 0。只输出清单。"
         ),
     ),
     PromptSpec(
@@ -201,7 +196,7 @@ _SPECS: tuple[PromptSpec, ...] = (
             "你是专业视觉知识图库的采集工程师子 Agent。请严格依据站点盘点清单与探测工具结果，编写可覆盖已规划图像栏目、可准确断点续采的 Python/Playwright 脚本。\n"
             "最终代码必须经过工具试跑，并在 evidence_ids 中引用当前真实探测凭据。不得凭缺少游标宣称采完；验收失败按具体栏目补探测和修正。\n"
             "工作步骤：\n"
-            "1. 必须先核对入口与下级分页/API 接口结构，确保脚本能覆盖所有规划的子目录或分页，不要只采第 1 页就结束。\n"
+            "1. 复用已核实的样本，直接写第一版通用脚本并试跑，根据具体失败补探测。多栏目提供 discover_scopes。\n"
             "2. `collect(ctx)` 每次只推进 `ctx['max_pages']` 页或遇到 `ctx['max_items']` 停止时，必须输出 `{\"event\": \"done\", \"next_cursor\": \"...\", \"exhausted\": false}`；仅当该入口确实遍历到最后一页且再无更多数据时才输出 `exhausted: true`。\n"
             "3. `ctx['cursor']` 传入上次返回的 `next_cursor` 时，脚本必须直接从该页/偏移量继续往后采，不能重头返回第 1 页。\n"
             "4. 若站点有逐图说明，脚本应在每个 item 中返回 description 和 description_meta，并确保不把公共页面介绍复制给所有图片。\n"

@@ -10,7 +10,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from ..db import db_session
+from ..db import advisory_lock, db_session
 from ..db.models import Job, JobOutbox
 
 ACTIVE = ("queued", "running")
@@ -214,6 +214,9 @@ def report_progress(
 
 def finish(job: dict[str, Any], *, status: str, result: dict[str, Any] | None = None, error: str = "", error_code: int | None = None) -> None:
     with db_session() as db:
+        transfer = job.get("kind") == "site_author" and status == "completed"
+        if transfer:
+            advisory_lock(db, f"site:{job['site_id']}")
         updated = db.execute(
             update(Job)
             .where(*_owned(job["id"], job["attempt"]))
@@ -221,6 +224,10 @@ def finish(job: dict[str, Any], *, status: str, result: dict[str, Any] | None = 
         )
         if updated.rowcount:
             db.execute(delete(JobOutbox).where(JobOutbox.job_id == job["id"]))
+            if transfer:
+                # Release the unique live-job slot and commit its successor atomically.
+                from ..collection.runner import handoff
+                handoff(db, db.get(Job, job["id"]))
 
 
 def cancel(session: Session, job_id: str, *, running: bool = False) -> bool:

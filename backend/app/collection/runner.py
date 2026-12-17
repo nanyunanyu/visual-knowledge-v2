@@ -136,7 +136,7 @@ def queue_site_mapping(site_id: str) -> dict[str, Any]:
         return {"site_id": site_id, "job_id": job_id, "status": "queued"}
 
 
-def queue_site_authoring(site_id: str, *, resume_report_id: str = "", allow_access_retry: bool = True) -> dict[str, Any]:
+def queue_site_authoring(site_id: str, *, resume_report_id: str = "", fresh_start: bool = False, allow_access_retry: bool = True) -> dict[str, Any]:
     with db_session() as db:
         advisory_lock(db, f"site:{site_id}")
         site = db.get(Site, site_id)
@@ -146,7 +146,7 @@ def queue_site_authoring(site_id: str, *, resume_report_id: str = "", allow_acce
             raise BusinessError(409, access.MANUAL_ACCESS_REASON)
         if site.access_block_reason and not allow_access_retry:
             raise SiteAccessBlocked(site.access_block_reason)
-        job_id = jobs.submit(db, "site_author", scope=f"site:{site_id}", site_id=site_id, payload={"resume_report_id": resume_report_id})
+        job_id = jobs.submit(db, "site_author", scope=f"site:{site_id}", site_id=site_id, payload={"resume_report_id": resume_report_id, "fresh_start": fresh_start})
         return {"site_id": site_id, "job_id": job_id, "status": "queued"}
 
 
@@ -179,26 +179,76 @@ def queue_site_collection(
             scopes = db.scalars(select(SiteScope).where(SiteScope.site_id == site_id)).all()
             if not set(scope_ids).issubset({s.id for s in scopes if verifier.eligible(s, adapter)}):
                 raise BusinessError(409, "所选栏目尚未验收或已跳过")
-        run_id = str(uuid4())
-        run = CollectionRun(
-            id=run_id,
-            site_id=site_id,
-            adapter_id=site.active_adapter_id,
-            trigger_kind=trigger_kind,
-            status="queued",
-            target_images=target_images,
-        )
-        db.add(run)
-        db.flush()
-        job_id = jobs.submit(
-            db,
-            "site_collect",
-            scope=f"site:{site_id}",
-            site_id=site_id,
-            run_id=run_id,
-            payload={"max_pages": max_pages, "scope_ids": scope_ids or []},
-        )
-        return {"site_id": site_id, "run_id": run_id, "job_id": job_id, "status": "queued"}
+        return _enqueue(db, site, trigger_kind, target_images, max_pages, scope_ids)
+
+
+def _enqueue(db, site, trigger_kind, target_images, max_pages, scope_ids):
+    site_id = site.id
+    run_id = str(uuid4())
+    run = CollectionRun(
+        id=run_id,
+        site_id=site_id,
+        adapter_id=site.active_adapter_id,
+        trigger_kind=trigger_kind,
+        status="queued",
+        target_images=target_images,
+    )
+    db.add(run)
+    db.flush()
+    job_id = jobs.submit(
+        db,
+        "site_collect",
+        scope=f"site:{site_id}",
+        site_id=site_id,
+        run_id=run_id,
+        payload={"max_pages": max_pages, "scope_ids": scope_ids or []},
+    )
+    return {"site_id": site_id, "run_id": run_id, "job_id": job_id, "status": "queued"}
+
+
+def _allowed_scopes(db, site, adapter_id, scope_ids):
+    if (not site or site.deleted_at or site.access_policy == "manual" or site.access_block_reason
+            or not adapter_id or adapter_id != site.active_adapter_id):
+        raise BusinessError(409, "活动版本或站点状态已变化，请重新确认采集")
+    ad = db.get(SiteAdapter, adapter_id)
+    if not ad or not ad.enabled or not ad.verified_scopes:
+        raise BusinessError(409, "尚无可采集的已验证栏目")
+    scopes = db.scalars(select(SiteScope).where(SiteScope.site_id == site.id)).all()
+    allowed = [sc.id for sc in scopes if verifier.eligible(sc, ad) and sc.status in {"pending", "partial", "failed"}]
+    if not allowed or not set(scope_ids).issubset(allowed):
+        raise BusinessError(409, "所选栏目已采完、已跳过或尚未验收")
+    return scope_ids or allowed
+
+
+def collect_after(site_id, job_id, payload):
+    with db_session() as db:
+        advisory_lock(db, f"site:{site_id}")
+        job = db.get(Job, job_id, with_for_update=True)
+        if not job or job.site_id != site_id or job.kind != "site_author":
+            raise BusinessError(404, "补验任务不存在")
+        request = payload.model_dump()
+        saved = job.payload.get("collect_after")
+        if saved:
+            if request != saved["options"] or job.status not in ("running", "completed"):
+                raise BusinessError(409, "交接参数或任务状态已变化")
+            return {"job_id": job.id, "status": job.status}
+        progress = (job.result or {}).get("progress", {})
+        if job.status != "running" or progress.get("stage") != "expansion":
+            raise BusinessError(409, "当前不在补验阶段")
+        ad_id = progress.get("meta", {}).get("adapter_id")
+        _allowed_scopes(db, db.get(Site, site_id), ad_id, payload.scope_ids)
+        job.payload = {**job.payload, "collect_after": {"options": request, "adapter_id": ad_id}}
+        return {"job_id": job.id, "status": job.status}
+
+
+def handoff(db, job):
+    request = job.payload.get("collect_after")
+    if request:
+        site = db.get(Site, job.site_id)
+        opts = request["options"]
+        ids = _allowed_scopes(db, site, request["adapter_id"], opts["scope_ids"])
+        queued = _enqueue(db, site, opts["trigger_kind"], opts["target_images"], opts["max_pages"], ids)
+        job.result = {**job.result, "collection": queued}
 
 
 def cancel_run(run_id: str) -> dict[str, Any]:
@@ -1048,7 +1098,7 @@ def _handle_site_map(job: dict[str, Any]):
 
 
 def _handle_site_author(job: dict[str, Any]):
-    res = script_author.author_site_script(job["site_id"], progress_cb=_job_progress_reporter, resume_report_id=job.get("payload", {}).get("resume_report_id", ""))
+    res = script_author.author_site_script(job["site_id"], progress_cb=_job_progress_reporter, resume_report_id=job.get("payload", {}).get("resume_report_id", ""), fresh_start=job.get("payload", {}).get("fresh_start", False))
     return "completed", "", res
 
 

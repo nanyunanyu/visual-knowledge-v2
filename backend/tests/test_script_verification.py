@@ -262,8 +262,8 @@ def test_site_author_exposes_live_progress_failure_and_cancellation(
     assert observed_snapshots[0]["progress"]["stage"] == "mapping"
     assert observed_snapshots[2]["progress"]["stage"] == "authoring"
     assert observed_snapshots[2]["processed"] == 1
-    assert observed_snapshots[2]["total"] == 22
-    assert "第 1/22 轮" in observed_snapshots[2]["progress"]["detail"]
+    assert observed_snapshots[2]["total"] == 50
+    assert "第 1/50 轮" in observed_snapshots[2]["progress"]["detail"]
     assert observed_snapshots[3]["processed"] == 2
     assert "试跑 1 次" in observed_snapshots[3]["progress"]["detail"]
 

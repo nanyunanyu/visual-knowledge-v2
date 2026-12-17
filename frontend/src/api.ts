@@ -149,6 +149,10 @@ export interface ScopeVerificationResult {
   cursor_resume_check?: { tested: boolean; passed: boolean; reason: string };
 }
 export interface PreparationReport {
+  batch?: number; reused_scopes?: number; resume_report_id?: string;
+  first_trial?: { seconds?: number; probes?: number };
+  phase_seconds?: Record<string, number>;
+  stage_usage?: Record<string, {calls: number; input: number; cached: number; output: number}>;
   id: string; status: string; adapter_id: string | null; job_id: string;
   schema_version: number; elapsed_seconds: number; stop_reason: string; phase?: string;
   config: Record<string, number | string | boolean>; budget: Record<string, number>;

@@ -226,6 +226,7 @@ def _job_summary(job: Job | None) -> dict[str, Any] | None:
         "total": job.total,
         "processed": job.processed,
         "progress": progress,
+        "collect_requested": bool(job.payload.get("collect_after")),
         "result": {k: job.result.get(k) for k in ("activated", "verification_status", "stop_reason", "adapter_id")} if isinstance(job.result, dict) else {},
         "error": job.error,
         "created_at": job.created_at.isoformat(),
@@ -470,7 +471,7 @@ def get_site_detail(site_id: str) -> dict[str, Any]:
                            .order_by(PreparationReport.created_at.desc()).limit(1))
         if report:
             data["latest_report"] = {"id": report.id, "job_id": report.job_id, "adapter_id": report.adapter_id,
-                "status": report.status, **{k: report.data.get(k) for k in ("phase", "budget", "trial_results", "stop_reason")}}
+                "status": report.status, **{k: report.data.get(k) for k in ("phase", "budget", "trial_results", "stop_reason", "first_trial", "batch", "reused_scopes", "resume_report_id", "stage_usage", "config")}}
         data["prep_jobs"] = [_job_summary(j) for j in prep_jobs]
         data["observation_counts"] = observations
         return data

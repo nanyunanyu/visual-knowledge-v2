@@ -24,12 +24,21 @@ def map_site(site_id: str):
 
 
 class AuthorInput(BaseModel):
+    fresh_start: bool = False
     resume_report_id: str = Field(default="", max_length=100)
 
 
 @router.post("/sites/{site_id}/author", status_code=202)
 def author_site(site_id: str, payload: AuthorInput | None = None):
-    return runner.queue_site_authoring(site_id, resume_report_id=payload.resume_report_id if payload else "")
+    p = payload or AuthorInput()
+    if p.fresh_start and p.resume_report_id:
+        raise BusinessError(422, "从头编写时不能指定续编报告")
+    return runner.queue_site_authoring(site_id, resume_report_id=p.resume_report_id, fresh_start=p.fresh_start)
+
+
+@router.post("/sites/{site_id}/author/{job_id}/collect-after", status_code=202)
+def collect_after(site_id: str, job_id: str, payload: runner.CollectSiteInput):
+    return runner.collect_after(site_id, job_id, payload)
 
 
 @router.post("/sites/{site_id}/collect", status_code=202)

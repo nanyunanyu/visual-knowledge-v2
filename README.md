@@ -70,12 +70,15 @@ python -m app.commands.cli sync-collectors
 
 ## 图片来源、验收和续编
 
-升级到 `0012_capture_scope` 后需要同时更新后端、沙箱和前端。现有已激活的旧脚本保留原执行范围。V3 验收以栏目为单位，只有独立验证通过的栏目和入口可以运行。待核查栏目保留采集进度。新版本覆盖减少时，请在脚本实验室核对通过和待核查列表，再手动切换。
+升级到 `0013_resume_snapshot` 后需要同时更新后端、沙箱和前端。现有已激活的旧脚本保留原执行范围。V3 验收以栏目为单位，只有独立验证通过的栏目和入口可以运行。待核查栏目保留采集进度。新版本覆盖减少时，请在脚本实验室核对通过和待核查列表，再手动切换。
 
 - 普通图片和官方静态 SVG 直接输出 `image_url`。SVG 由沙箱在禁止网络请求的页面内转换，默认长边 2048 像素，最长边上限 4096。PNG 用于识图、预览和交付，SVG 原件通过资产详情下载。
 - 对于用记录 ID 构造图片地址的 JSON API，在 `extraction` 中指定 `id_path`、同源 `image_template` 和可选 `detail_template`，模板仅允许一个 `{id}`。脚本返回同一 ID 的 `stable_id`。可用 `required_path` 指定必要图片数据，值为空的记录返回 `{"event":"skip","reason":"missing_image","stable_id":"…"}`。网络异常不能当作缺图跳过。
 - 对网页元素，在 `extraction` 中指定 `items_css`，`capture_method` 选 `browser_download`、`inline_svg` 或 `element_screenshot`。脚本返回同名方式、等于 `items_css` 的 `selector`、从 0 开始的 `index`、`page_url`、唯一的 `stable_id` 以及去除原片段并追加 `#element-序号` 的 `image_url`。沙箱重新定位并采集，目标应能在来源页重现。旧脚本仍可运行本地文件模式，新版本需提供可复核的来源。
-- “继续编写”调用 `POST /api/v1/sites/{site_id}/author` 并传入 `resume_report_id`。新任务引用上次清单与候选代码，重新取得本轮凭据。模型单次请求默认限时 300 秒，可在「采集策略 → 高级预算」调整。传输中断或超时后最多重试两次，分别等待 2 秒和 5 秒。每次重试重新计算请求时限，所有尝试受当前阶段剩余时间限制。预算耗尽后需手动续编。
+- 编写前优先抽样，取得可执行的提取规则后就试跑。试跑、修正和分批验收共用任务预算。默认总探测 120 次，其中编写预留 16 次、独立验收预留 24 次。任务最长 60 分钟，最多试跑 8 次、修正 4 次。报告中的缓存读取量已包含在输入 Token 中。
+- 首批独立验收通过后，脚本可通过 `discover_scopes(ctx)` 返回包含 `scope_key`、`entry_url` 和 `label` 的栏目。系统默认每批补验 8 个同站入口，仅将已验证的栏目加入可采范围。同类结构问题最多集中修正一次。部分通过不代表全站已采全。
+- 补验期间点击“结束补验并采集”会在当前栏目结束后交接，接口为 `POST /api/v1/sites/{site_id}/author/{job_id}/collect-after`，参数沿用采集接口。未提出该请求时，编写任务不会自动发起正式采集。
+- “继续编写”调用 `POST /api/v1/sites/{site_id}/author` 并传入 `resume_report_id`。不指定报告时默认恢复同站点、同入口的可用进度，传入 `fresh_start=true` 可从头编写。恢复时重新核对关键样本，旧凭据仅供参考。模型单次请求默认限时 300 秒，可在「采集策略 → 高级预算」调整。传输中断或超时后最多重试两次，分别等待 2 秒和 5 秒。每次重试重新计算请求时限，所有尝试受当前阶段剩余时间限制。预算耗尽后需手动续编。
 - 在仓库根目录运行 `docker compose run --rm --no-deps -T script-sandbox python - < backend/tests/browser_capture_smoke.py`，可用本地图表验证 Canvas、WebGL、内联 SVG 和空白截图拦截。
 
 ## Local Development & Tests

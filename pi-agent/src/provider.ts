@@ -39,7 +39,7 @@ export function createProvider(peer: Peer, sessionKey: string, schema: Record<st
             }
           }
         }
-        if (schemaName === "site_manifest") compactMappingProbes(input, model.contextWindow);
+        if (schemaName === "site_manifest" || schemaName === "script_author") compactMappingProbes(input, model.contextWindow);
         const body = {
           model: model.id, input,
           tools: isCompaction ? [] : tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters, strict: false })),

@@ -13,15 +13,15 @@ const dirty = computed(() => JSON.stringify(saved.value) !== JSON.stringify(draf
 
 const verificationFields = [
   { key: "prepare_timeout_minutes", label: "任务时限（分钟）", min: 2, max: 90 },
-  { key: "prepare_max_repairs", label: "最多自动修正次数", min: 0, max: 3 },
-  { key: "verify_scope_target", label: "验收栏目目标数", min: 1, max: 12 },
-  { key: "verify_scope_limit", label: "验收栏目上限", min: 1, max: 24 },
+  { key: "prepare_max_repairs", label: "最多自动修正次数", min: 0, max: 4 },
+  { key: "verify_scope_target", label: "每批验收栏目目标数", min: 1, max: 12 },
+  { key: "verify_scope_limit", label: "每批验收栏目上限", min: 1, max: 24 },
 ] as const;
 
 const budgetFields = [
   { key: "prepare_model_timeout_seconds", label: "模型单次请求超时（秒）", min: 30, max: 600 },
   { key: "prepare_probe_limit", label: "探测总次数", min: 4, max: 120 },
-  { key: "prepare_mapping_probe_limit", label: "盘点探测上限", min: 2, max: 80 },
+  { key: "prepare_mapping_probe_limit", label: "抽样盘点上限（获得样本后提前结束）", min: 2, max: 80 },
   { key: "prepare_author_probe_limit", label: "编写探测上限", min: 2, max: 60 },
   { key: "prepare_turn_limit", label: "模型交互总轮数", min: 4, max: 120 },
   { key: "prepare_turns_per_loop", label: "单轮推理上限", min: 4, max: 120 },

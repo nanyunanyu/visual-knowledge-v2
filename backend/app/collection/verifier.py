@@ -26,6 +26,17 @@ from ..source_context import summarize_item_contexts
 from . import sandbox_client, preparation
 
 
+def _image_resource(url):
+    # HTTP fragments never reach the media server. Keep SVG references and
+    # synthetic element identities intact, as well as every query parameter.
+    if isinstance(url, str) and url.startswith(("https://", "http://")) and "#" in url:
+        base, _, fragment = url.partition("#")
+        if (not fragment.startswith("element-")
+                and re.search(r"\.(?:jpe?g|jpe|png|gif|webp|avif)$", base.split("?", 1)[0], re.IGNORECASE)):
+            return base
+    return url
+
+
 def _item_identity(item: dict[str, Any]) -> str:
     stable = str(item.get("stable_id") or "").strip()
     if stable:
@@ -411,7 +422,7 @@ def _verify_scope(
         issues.append(f"有效且不同的样图不足 {minimum} 张")
 
     source_items = facts.get("items") or []
-    source_images = {i["image_url"] for i in source_items if i.get("image_url")}
+    source_images = {_image_resource(i["image_url"]) for i in source_items if i.get("image_url")}
 
     def matches(src, output):
         if not src.get("selector") and output.get("capture_method") in sandbox_client.ELEMENT_METHODS:
@@ -425,7 +436,7 @@ def _verify_scope(
             return (src["record_id"] == str(output.get("stable_id")) and
                     src.get("image_url") == output.get("image_url") and
                     (not src.get("page_url") or src["page_url"] == output.get("page_url")))
-        if src.get("image_url") and src["image_url"] == (
+        if src.get("image_url") and _image_resource(src["image_url"]) == _image_resource(
             output.get("image_url") or output.get("source_url")
         ):
             return True
@@ -446,7 +457,7 @@ def _verify_scope(
             f"来源中有 {len(missing)} 个图片条目未对应输出（或仍需详情原图证据）"
         )
     # Verify full-resolution/detail transformations against independently probed detail pages.
-    extra = [i for i in items[:5] if i.get("image_url") not in source_images]
+    extra = [i for i in items[:5] if _image_resource(i.get("image_url")) not in source_images]
     source_details = {i.get("page_url") for i in source_items if i.get("page_url")}
     detail_descriptions = {}
     for item in extra:
@@ -603,11 +614,11 @@ def _verify_scope(
                 )
                 facts2 = independent.get("extracted") or {}
                 observed2 = {
-                    s.get("image_url")
+                    _image_resource(s.get("image_url"))
                     for s in facts2.get("items", [])
                     if s.get("image_url")
                 }
-                output2 = {i.get("image_url") for i in second_items}
+                output2 = {_image_resource(i.get("image_url")) for i in second_items}
                 if (
                     facts2.get("truncated")
                     or not facts2.get("items")
@@ -685,11 +696,13 @@ def dry_run_verify_script(
     progress_cb: Callable[..., None] | None = None,
     manifest: dict[str, Any] | None = None,
     full: bool = False,
+    batch_keys: list[str] | None = None,
+    baseline: dict | None = None,
 ) -> dict[str, Any]:
     sandbox_client.validate_script(script_code)
     ctx = preparation.current()
     assert ctx
-    ctx.phase = "verification"
+    ctx.phase = "verification" if batch_keys is None else "expansion"
     with db_session() as db:
         site = db.get(Site, site_id)
         if not site or site.deleted_at is not None:
@@ -698,6 +711,23 @@ def dry_run_verify_script(
         fingerprint = target_fingerprint(site, targets)
     planned = {s["scope_key"] for s in (manifest or {}).get("scopes", []) if s.get("scope_key")}
     selected, issues = select_scopes([s for s in targets if not planned or s["scope_key"] in planned], ctx.options)
+    prior = []
+    if batch_keys is not None and full:
+        by_key = {sc["scope_key"]: sc for sc in targets}
+        selected = [by_key[key] for key in batch_keys if key in by_key]
+        issues = []
+        if baseline:
+            if (baseline["script_sha256"] != hashlib.sha256(script_code.encode()).hexdigest()
+                    or baseline["policy_version"] != preparation.POLICY_VERSION
+                    or not baseline["full_verification"]):
+                raise BusinessError(409, "脚本或策略变更，必须重新验收")
+            # Only additive changes are permitted between batches.
+            for row in baseline["scope_results"]:
+                sc = by_key.get(row["scope_key"])
+                if not sc or row.get("fingerprint") != target_fingerprint(site, [sc]):
+                    raise BusinessError(409, "栏目规则已变化，请重新验收")
+                if row["scope_key"] not in batch_keys:
+                    prior.append(row)
     warnings = []
     if full and selected and issues:
         warnings, issues = issues, []
@@ -710,8 +740,12 @@ def dry_run_verify_script(
         }]
         if entry_url:
             selected[0].pop("probe_request", None)
-    rows = []
+    rows = list(prior)
     for sc in selected:
+        if batch_keys is not None:
+            from .coverage import requested
+            if requested(ctx) or not ctx.remaining_probes("verification") or ctx.remaining() < 2:
+                break
         try:
             rows.append(
                 _verify_scope(
@@ -734,19 +768,23 @@ def dry_run_verify_script(
                     "issues": [str(getattr(exc, "detail", exc))],
                 }
             )
+            if batch_keys is not None and (not ctx.remaining_probes("verification") or getattr(exc, "status_code", None) == 408):
+                rows.pop()
+                break
             if getattr(exc, "status_code", None) == 408:
                 issues.append("达到任务时间预算，验收未完成")
                 break
+        rows[-1]["fingerprint"] = target_fingerprint(site, [sc])
         ctx.verification = {
             "scope_results": rows,
             "issues": issues,
             "total_scopes": len(targets),
-            "selected_scopes": len(selected),
+            "selected_scopes": len(selected) + len(prior),
         }
         ctx.persist()
     passed = (
         bool(rows)
-        and len(rows) == len(selected)
+        and len(rows) == len(selected) + len(prior)
         and all(r["passed"] for r in rows)
         and not issues
     )
@@ -767,9 +805,9 @@ def dry_run_verify_script(
         "scope_results": rows,
         "issues": issues,
         "total_scopes": len(targets),
-        "selected_scopes": len(selected),
+        "selected_scopes": len(selected) + len(prior),
         "verified_scopes": sum(r["passed"] for r in rows),
-        "untested_scopes": [s["scope_key"] for s in targets if s not in selected],
+        "untested_scopes": [s["scope_key"] for s in targets if s["scope_key"] not in {row["scope_key"] for row in rows}],
         "verification_status": "verified"
         if passed
         else "partial" if full and verified and not issues
@@ -887,6 +925,8 @@ def verify_and_save_script(
     activate_on_pass: bool = True,
     progress_cb: Callable[..., None] | None = None,
     existing_adapter_id: str | None = None,
+    batch_keys: list[str] | None = None,
+    baseline: dict | None = None,
 ) -> dict[str, Any]:
     # Save a reviewable candidate before network verification; failed and timed-out versions survive.
     from ..sites.adapters import save_adapter_version
@@ -917,6 +957,8 @@ def verify_and_save_script(
         script_code=script_code,
         manifest=manifest,
         full=True,
+        batch_keys=batch_keys,
+        baseline=baseline,
         progress_cb=progress_cb,
     )
     status = report["verification_status"]
@@ -927,13 +969,25 @@ def verify_and_save_script(
         ad = db.get(SiteAdapter, candidate["id"])
         if not site or site.deleted_at is not None or not ad:
             raise BusinessError(404, "站点或候选脚本不存在")
+        if batch_keys is None and origin == "agent_generated" and site.active_adapter_id != ad.id:
+            ad.manifest_json = manifest or {}
+        if batch_keys is not None:
+            if (site.active_adapter_id != ctx.initial_active_adapter_id or not ad.enabled
+                    or ad.script_code != script_code or ad.script_sha256 != report["script_sha256"]
+                    or target_fingerprint(site, _scope_targets(db, site, manifest)) != report["target_fingerprint"]):
+                raise BusinessError(409, "站点或版本变化，已停止补验")
+            if site.active_adapter_id == ad.id and not set(ad.verified_scopes or {}).issubset(report["allowed_scope_keys"]):
+                raise BusinessError(409, "禁止缩小活动版本覆盖范围")
+            ad.manifest_json = manifest
         ad.strategy_summary = strategy_summary.strip()[:1000] or ad.strategy_summary
         ad.verification_status = status
         ad.verification_policy_version = preparation.POLICY_VERSION
-        ad.verification_report_json = preparation.compact(report)
+        ad.verification_report_json = preparation.compact(report, complete=True)
         active = False
         if activate_on_pass and status in {"verified", "partial"}:
             active = activate_verified(db, site, ad)
+            if active:
+                ctx.initial_active_adapter_id = ad.id
         if status != "verified":
             site.needs_coverage_check = True
         site.updated_at = utcnow()

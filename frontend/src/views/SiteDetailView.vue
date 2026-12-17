@@ -44,11 +44,12 @@ let lastWatchedJob: { id: string; kind: string } | null = null;
 
 const AUTHOR_STAGES = [
   { key: "queue", label: "排队等待" },
-  { key: "authoring", label: "AI 探索与编写" },
-  { key: "verify_run1", label: "试采第 1 轮" },
-  { key: "verify_samples", label: "样本下载质检" },
-  { key: "verify_cursor", label: "Cursor 断点校验" },
-  { key: "saving", label: "保存候选与结果" },
+  { key: "restore", label: "恢复进度" },
+  { key: "mapping", label: "抽样探测" },
+  { key: "authoring", label: "编写与试跑" },
+  { key: "verify_run1", label: "独立验收" },
+  { key: "expansion", label: "分批补验" },
+  { key: "saving", label: "保存结果" },
 ];
 
 const MAP_STAGES = [
@@ -84,13 +85,23 @@ const prepFailure = computed<Data | null>(() => {
 });
 
 const activeScopes = computed(() => site.value?.adapters?.find((a: Data) => a.id === site.value?.active_adapter_id)?.verified_scopes);
+const canHandoff = computed(() => activeJob.value?.kind === "site_author" &&
+  activeJob.value?.progress?.stage === "expansion" && activeJob.value?.progress?.meta?.adapter_id &&
+  activeJob.value.progress.meta.adapter_id === site.value?.active_adapter_id);
+const handoffJob = ref("");
+const selectedScopes = ref<string[]>([]);
+const availableScopes = computed(() => (site.value?.scopes || []).filter((s: Data) =>
+  ["pending", "partial", "failed"].includes(s.status) && activeScopes.value?.[s.scope_key] === s.entry_url));
+const activeVersion = computed(() => site.value?.adapters?.find((a: Data) => a.id === site.value?.active_adapter_id));
 const latest = computed(() => site.value?.latest_report);
 const trials = computed<Data[]>(() => latest.value?.trial_results || []);
 const failureHelp = computed(() => {
   const reason = String(site.value?.access_block_reason || prepFailure.value?.error || site.value?.last_error || "");
   if (site.value?.access_block_reason) return "访问受限，请检查站点凭据";
   if (/模型|Pi Agent/.test(reason)) return "模型连接异常，请检查模型服务后续编";
-  if (/预算|上限/.test(reason)) return "任务预算已用完，可从已保存的进度续编";
+  if (/预算|上限/.test(reason)) return latest.value?.adapter_id
+    ? "已保存候选脚本，续编时会先复核已有样本。"
+    : "已保存探测进度，尚未生成脚本。可继续编写。";
   if (/SVG|JPEG|PNG|图片格式/.test(reason)) return "原图格式待核查，续编时可使用 SVG 转换或浏览器元素采集";
   if (/分页|游标|断点/.test(reason)) return "分页或断点验证未通过，请检查续采结果";
   if (/证据|来源/.test(reason)) return "图片来源待核实，请查看探测报告";
@@ -122,13 +133,9 @@ const jobStageDisplay = computed(() => {
     return { steps: MAP_STAGES, currentIndex: idx };
   }
   if (job.kind === "site_author" || job.kind === "site_verify" || (job.kind === "site_collect" && stage)) {
-    let idx = 1;
-    if (job.status === "queued") idx = 0;
-    else if (stage === "prepare" || stage === "authoring") idx = 1;
-    else if (stage === "validate_ast" || stage === "verify_run1") idx = 2;
-    else if (stage === "verify_samples") idx = 3;
-    else if (stage === "verify_cursor") idx = 4;
-    else if (stage === "saving") idx = 5;
+    const idx = job.status === "queued" ? 0 : stage === "restore" ? 1
+      : ["mapping", "probe"].includes(stage) ? 2 : ["authoring", "prepare"].includes(stage) ? 3
+      : stage === "expansion" ? 5 : stage === "saving" ? 6 : 4;
     return { steps: AUTHOR_STAGES, currentIndex: idx };
   }
   return null;
@@ -196,10 +203,10 @@ async function toggleFlag(field: "auto_process_ai" | "schedule_enabled" | "needs
   }
 }
 
-async function trigger(kind: "map" | "author", resume = "") {
+async function trigger(kind: "map" | "author", resume = "", fresh = false) {
   busy.value = true;
   try {
-    await api(`/sites/${siteId.value}/${kind}`, { method: "POST", ...(resume ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify({resume_report_id: resume})} : {}) });
+    await api(`/sites/${siteId.value}/${kind}`, { method: "POST", ...(resume || fresh ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify({resume_report_id: resume, fresh_start: fresh})} : {}) });
     toast.success(kind === "map" ? "已排队站点结构盘点" : "已排队 AI 编写与完整验收");
     await load(true);
   } catch (e) {
@@ -212,17 +219,19 @@ async function trigger(kind: "map" | "author", resume = "") {
 async function startCollect() {
   busy.value = true;
   try {
-    await api(`/sites/${siteId.value}/collect`, {
+    const path = handoffJob.value ? 'author/' + handoffJob.value + '/collect-after' : 'collect';
+    await api(`/sites/${siteId.value}/${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         trigger_kind: site.value?.collection_status === "partial" ? "resume" : "manual",
         target_images: runTargetImages.value || 0,
         max_pages: runMaxPages.value || 0,
+        scope_ids: selectedScopes.value,
       }),
     });
     runLimitModal.value = false;
-    toast.success("已启动站点采集运行");
+    toast.success(handoffJob.value ? "已请求在当前栏目验完后采集" : "已启动站点采集运行");
     await load(true);
   } catch (e) {
     toast.error((e as Error).message);
@@ -417,11 +426,19 @@ onUnmounted(() => {
           <Sparkles v-else class="h-3.5 w-3.5" />
           {{ activeJob?.kind === "site_author" ? "编写与验证中..." : "AI 编脚本并严验证" }}
         </button>
-        <button
+        <button v-if="latest && !activeJob && site.access_policy !== 'manual'" type="button"
+          :disabled="busy" class="rounded-lg border px-3 py-1.5 text-xs dark:border-slate-700"
+          @click="trigger('author', '', true)">从头编写</button>
+        <button v-if="canHandoff" type="button" :disabled="busy || activeJob?.collect_requested"
+          class="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs text-white disabled:opacity-60"
+          @click="selectedScopes = []; handoffJob = activeJob!.id; runLimitModal = true">
+          {{ activeJob?.collect_requested ? "等待当前栏目验完" : "结束补验并采集" }}
+        </button>
+        <button v-else
           type="button"
           :disabled="busy || Boolean(activeJob) || site.access_policy === 'manual'"
           class="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-sky-500"
-          @click="runLimitModal = true"
+          @click="selectedScopes = []; handoffJob = ''; runLimitModal = true"
         >
           <Play class="h-3.5 w-3.5" /> {{ site.collection_status === 'partial' ? '从断点续采' : '启动采集' }}
         </button>
@@ -470,6 +487,14 @@ onUnmounted(() => {
         {{ formatJobProgress(activeJob) }}
       </div>
 
+      <div v-if="latest?.job_id === activeJob.id" class="flex flex-wrap gap-3 text-xs text-slate-500">
+        <span v-if="latest.resume_report_id">已载入 {{ latest.reused_scopes || 0 }} 个历史栏目线索</span>
+        <span>探测 {{ latest.budget?.probes || 0 }} / {{ latest.config?.prepare_probe_limit }}</span>
+        <span>试跑 {{ latest.budget?.trials || 0 }} 次</span>
+        <span v-if="latest.batch">第 {{ latest.batch }} 批补验</span>
+        <button v-if="latest.adapter_id" class="text-sky-600" @click="openCandidate">查看候选脚本</button>
+        <button class="text-sky-600" @click="activeTab = 'reports'">查看消耗和验收报告</button>
+      </div>
       <div v-if="activeJob.status === 'running' && activeJob.total > 0" class="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
         <div
           class="h-full rounded-full bg-sky-600 transition-all duration-300 dark:bg-sky-400"
@@ -523,6 +548,19 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <div v-if="!activeJob && activeVersion?.verification_status === 'partial'"
+      class="flex flex-wrap items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+      <span>部分通过，可采集 {{ Object.keys(activeScopes || {}).length }} 个栏目。其余栏目待核查。</span>
+      <button v-if="activeVersion.origin === 'agent_generated'" :disabled="busy || site.access_policy === 'manual'"
+        class="font-semibold underline" @click="trigger('author')">继续补验</button>
+      <button @click="activeTab = 'reports'">查看报告</button>
+    </div>
+    <div v-if="!activeJob && !prepFailure && latest?.adapter_id && latest.adapter_id !== site.active_adapter_id"
+      class="flex flex-wrap gap-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+      <span class="max-w-3xl break-words">已保存候选版本。{{ latest.stop_reason?.slice(0, 120) }}</span>
+      <button class="font-semibold underline" @click="openCandidate">查看候选脚本</button>
+      <button @click="activeTab = 'reports'">查看验收缺项</button>
+    </div>
     <!-- Funnel & Strategy Strip -->
     <div class="grid gap-4 rounded-xl border border-slate-200 bg-white p-4 md:grid-cols-4 dark:border-slate-800 dark:bg-slate-900">
       <div class="md:col-span-2">
@@ -890,7 +928,7 @@ onUnmounted(() => {
     </section>
 
     <!-- Modals -->
-    <AppDialog v-model:open="runLimitModal" title="启动站点采集 / 断点续采">
+    <AppDialog v-model:open="runLimitModal" :title="handoffJob ? '结束补验并采集已通过栏目' : '启动站点采集 / 断点续采'">
       <div class="space-y-3 text-sm">
         <div class="grid grid-cols-2 gap-3">
           <div>
@@ -902,10 +940,18 @@ onUnmounted(() => {
             <input v-model.number="runMaxPages" type="number" min="0" class="w-full rounded-lg border border-slate-300 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950" />
           </div>
         </div>
-        <p class="text-xs text-slate-500">注意：达到限额暂停时，V2 会完整保留所有 Scope 断点游标并将站点标为「断点待续采」，绝不会丢失进度。</p>
+        <details v-if="availableScopes.length">
+          <summary class="cursor-pointer text-xs font-medium">限定栏目 · {{ selectedScopes.length ? '已选 ' + selectedScopes.length + ' 个' : '全部已通过且待采集的栏目' }}</summary>
+          <div class="mt-2 max-h-44 space-y-1 overflow-auto text-xs">
+            <label v-for="sc in availableScopes" :key="sc.id" class="flex gap-2">
+              <input v-model="selectedScopes" type="checkbox" :value="sc.id" /> {{ sc.label || sc.scope_key }}
+            </label>
+          </div>
+        </details>
+        <p class="text-xs text-slate-500">{{ handoffJob ? "当前栏目验完后停止补验，保留其余进度。未选择栏目时采集交接时已通过的待采栏目。" : "达到限额后保留各栏目断点，下次可从断点续采。" }}</p>
         <div class="flex justify-end gap-2 pt-2">
           <button type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700" @click="runLimitModal = false">取消</button>
-          <button type="button" class="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-medium text-white dark:bg-sky-500" @click="startCollect">立即启动</button>
+          <button type="button" class="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-medium text-white dark:bg-sky-500" @click="startCollect">{{ handoffJob ? '当前栏目验完后采集' : '立即启动' }}</button>
         </div>
       </div>
     </AppDialog>

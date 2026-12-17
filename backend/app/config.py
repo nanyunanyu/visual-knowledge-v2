@@ -220,7 +220,7 @@ def public_profile(kind: str) -> dict[str, Any]:
     return out
 
 
-def redact_secrets(value: str, *request_keys: str) -> str:
+def redaction_keys(*request_keys: str) -> tuple[str, ...]:
     from . import model_settings
 
     secrets = [*request_keys, *(os.getenv(name, "") for name in ("AGENT_API_KEY", "VISION_API_KEY", "AUDIT_API_KEY"))]
@@ -228,7 +228,11 @@ def redact_secrets(value: str, *request_keys: str) -> str:
         secrets.extend(model_settings.saved_secrets())
     except Exception:
         pass
-    for sec in sorted(set(filter(None, secrets)), key=len, reverse=True):
+    return tuple(sorted(set(filter(None, secrets)), key=len, reverse=True))
+
+
+def redact_secrets(value: str, *request_keys: str) -> str:
+    for sec in redaction_keys(*request_keys):
         value = value.replace(sec, "[REDACTED]")
     return value
 
@@ -245,9 +249,9 @@ def collector_options() -> dict[str, Any]:
             return default
 
     try:
-        max_repairs = min(max(int(raw.get("prepare_max_repairs", "1")), 0), 3)
+        max_repairs = min(max(int(raw.get("prepare_max_repairs", "4")), 0), 4)
     except ValueError:
-        max_repairs = 1
+        max_repairs = 4
     policy = raw.get("policy", "open").strip().lower()
     mode = raw.get("resolution_mode", "any")
     if mode not in {"any", "custom", *constants.RESOLUTION_PRESETS}:
@@ -316,16 +320,16 @@ class AuditSettingsInput(BaseModel):
 
 
 PREPARATION_LIMITS = {
-    "prepare_timeout_minutes": (20, 90),
+    "prepare_timeout_minutes": (60, 90),
     "prepare_model_timeout_seconds": (300, 600),
-    "prepare_probe_limit": (48, 120),
-    "prepare_mapping_probe_limit": (32, 80),
-    "prepare_author_probe_limit": (24, 60),
-    "prepare_turn_limit": (48, 120),
-    "prepare_turns_per_loop": (22, 120),
-    "prepare_trial_limit": (4, 12),
-    "verify_scope_target": (6, 12),
-    "verify_scope_limit": (12, 24),
+    "prepare_probe_limit": (120, 120),
+    "prepare_mapping_probe_limit": (80, 80),
+    "prepare_author_probe_limit": (60, 60),
+    "prepare_turn_limit": (120, 120),
+    "prepare_turns_per_loop": (50, 120),
+    "prepare_trial_limit": (8, 12),
+    "verify_scope_target": (8, 12),
+    "verify_scope_limit": (20, 24),
 }
 
 
@@ -337,17 +341,17 @@ class CollectorSettingsInput(BaseModel):
     custom_long_edge: int = Field(default=1280, ge=1, le=constants.MAX_RESOLUTION_EDGE)
     custom_short_edge: int = Field(default=720, ge=1, le=constants.MAX_RESOLUTION_EDGE)
     max_pages_per_run: int = Field(default=120, ge=5, le=2000)
-    prepare_timeout_minutes: int = Field(default=20, ge=2, le=90)
+    prepare_timeout_minutes: int = Field(default=60, ge=2, le=90)
     prepare_model_timeout_seconds: int = Field(default=300, ge=30, le=600)
-    prepare_probe_limit: int = Field(default=48, ge=4, le=120)
-    prepare_mapping_probe_limit: int = Field(default=32, ge=2, le=80)
-    prepare_author_probe_limit: int = Field(default=24, ge=2, le=60)
-    prepare_turn_limit: int = Field(default=48, ge=4, le=120)
-    prepare_turns_per_loop: int = Field(default=22, ge=4, le=120)
-    prepare_trial_limit: int = Field(default=4, ge=1, le=12)
-    prepare_max_repairs: int = Field(default=1, ge=0, le=3)
-    verify_scope_target: int = Field(default=6, ge=1, le=12)
-    verify_scope_limit: int = Field(default=12, ge=1, le=24)
+    prepare_probe_limit: int = Field(default=120, ge=4, le=120)
+    prepare_mapping_probe_limit: int = Field(default=80, ge=2, le=80)
+    prepare_author_probe_limit: int = Field(default=60, ge=2, le=60)
+    prepare_turn_limit: int = Field(default=120, ge=4, le=120)
+    prepare_turns_per_loop: int = Field(default=50, ge=4, le=120)
+    prepare_trial_limit: int = Field(default=8, ge=1, le=12)
+    prepare_max_repairs: int = Field(default=4, ge=0, le=4)
+    verify_scope_target: int = Field(default=8, ge=1, le=12)
+    verify_scope_limit: int = Field(default=20, ge=1, le=24)
 
 
 def save_profile(kind: Literal["agent", "vision"], payload: AgentSettingsInput | VisionSettingsInput) -> dict[str, Any]:

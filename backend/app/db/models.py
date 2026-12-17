@@ -140,6 +140,7 @@ class SiteAdapter(Base):
 
 
 class PreparationReport(Base):
+    resume_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"), nullable=False)
     __tablename__ = "preparation_reports"
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     site_id: Mapped[str] = mapped_column(Text, ForeignKey("sites.id", ondelete="CASCADE"), index=True, nullable=False)

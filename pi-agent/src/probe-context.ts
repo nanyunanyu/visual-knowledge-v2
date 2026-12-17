@@ -1,4 +1,4 @@
-// Summarize only the outgoing mapping request. Keep the transcript and the
+// Summarize outgoing probe results. Keep the transcript and the
 // original probe receipts intact for later verification.
 export function compactMappingProbes(input: Record<string, any>[], contextWindow: number) {
   const budget = Math.min(128 * 1024, contextWindow * 2);
@@ -43,6 +43,7 @@ function summarizeProbe(probe: Record<string, any>, limit: number) {
     summary[key] = value;
     if (Buffer.byteLength(JSON.stringify(summary)) > limit) delete summary[key];
   }
+  include("guidance", probe.guidance);
   include("url", probe.url);
   include("error", probe.error);
   if (extracted) {

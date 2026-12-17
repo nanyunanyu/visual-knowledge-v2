@@ -211,10 +211,23 @@ class PiTaskClient:
                 if self.calls > self.max_turns:
                     self._send_reply(frame, error="Pi Agent 超过本轮推理上限")
                     return
-            with usage_context(stage="cache_warm" if warm else self.stage, job_id=ctx.job_id if ctx else "", site_id=getattr(ctx, "site_id", ""), connection=self.connection):
+            stage = "repair" if ctx and ctx.phase == "repair" else self.stage
+            with usage_context(stage="cache_warm" if warm else stage, job_id=ctx.job_id if ctx else "", site_id=getattr(ctx, "site_id", ""), connection=self.connection):
                 attempt_token = job_repo.current_attempt.set(self.job_attempt)
                 try:
                     body = p.get("body") or {}
+                    if not warm and ctx and body.get("tools"):
+                        # Ask for the structured result as soon as the only remaining action is submission.
+                        mapping_done = self.stage == "mapping" and (
+                            self.toolbox.sample_found or self.toolbox.no_progress >= 3
+                            or self.toolbox.probe_calls >= self.toolbox.allowance
+                            or not ctx.remaining_probes("mapping"))
+                        trials_done = self.stage == "authoring" and (
+                            ctx.counts["trials"] >= ctx.options["prepare_trial_limit"]
+                            or (self.toolbox.last_passing_script and self.toolbox.test_calls >= 2)
+                        )
+                        if mapping_done or trials_done:
+                            body = {**body, "tool_choice": "none"}
                     attempt_timeout = ctx.options["prepare_model_timeout_seconds"] if ctx else 180
                     timeout = attempt_timeout
                     if ctx:
